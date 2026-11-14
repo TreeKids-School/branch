@@ -9,6 +9,8 @@ import { getRoleFromPost } from '../app_constants';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { firestore } from '../firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
+import { createChatSubmission, isChatSendShortcut, sameChatDraft } from '../utils/chatSubmission';
+import { localDateString, draftScopeKey, draftStorageKey, treeDraftConflicts } from '../utils/reportScope';
 
 // Smart name detection helper (excluding common stop words)
 const scanForNames = (text, okWords = []) => {
@@ -66,8 +68,9 @@ export default function MemoPanel({
     onUpdate, 
     result, 
     selectedDate: propSelectedDate, 
+    officeId,
     staffList = [], 
-    onSaveTree, 
+    onSaveTree: saveTreeForReport,
     onClose,
     activeTab = 'tree',
     setActiveTab,
@@ -91,11 +94,14 @@ export default function MemoPanel({
     const [futurePlanContent, setFuturePlanContent] = useState('');
     const [copiedFuturePlanEditor, setCopiedFuturePlanEditor] = useState(false);
     const initialFutureTextRef = useRef('');
+    const draftDate = propSelectedDate || localDateString();
+    const draftScope = draftScopeKey(draftDate, officeId, child?.id);
+    const [hydratedDraftScope, setHydratedDraftScope] = useState(null);
+    const onSaveTree = (childId, updates) => saveTreeForReport(childId, updates, { date: draftDate, officeId });
 
     // ── 端末内下書き保護（手元ボード）用ヘルパー ──
     const getDraftKey = (childId) => {
-        const datePart = propSelectedDate || new Date().toISOString().slice(0, 10);
-        return `tree_draft_${datePart}_${childId}`;
+        return draftStorageKey(draftDate, officeId, childId);
     };
     const clearDraft = (childId) => {
         if (!childId) return;
@@ -107,7 +113,7 @@ export default function MemoPanel({
     };
 
     const handleClose = () => {
-        if (child?.id) {
+        if (child?.id && !hasConflict && hydratedDraftScope === draftScope) {
             const updates = {
                 ...result,
                 D: treeContent,
@@ -123,11 +129,18 @@ export default function MemoPanel({
     // === チャットメモ（赤）用 State / ロジック ===
     // ==========================================
         const [chatText, setChatText] = useState('');
+        const [isChatSending, setIsChatSending] = useState(false);
+        const [chatSendError, setChatSendError] = useState('');
+        const chatComposingRef = useRef(false);
+        const chatDraftRef = useRef(null);
+        const chatSaveRef = useRef(onSave);
+        chatSaveRef.current = onSave;
         const [editingChatId, setEditingChatId] = useState(null);
         const [editChatContent, setEditChatContent] = useState('');
         const [editChatTags, setEditChatTags] = useState([]); // 編集中メッセージのタグ
         const [showHelpChat, setShowHelpChat] = useState(false);
         const [selectedTags, setSelectedTags] = useState([]); // 複数タグ対応
+        chatDraftRef.current = { childId: child?.id, date: draftDate, officeId, text: chatText, tags: selectedTags };
         const [programSelectPopover, setProgramSelectPopover] = useState(null); // 複数プログラム選択ポップオーバー { tag }
 
         // 有効なプログラムリストの取得（複数プログラム対応）
@@ -214,14 +227,30 @@ export default function MemoPanel({
             );
         };
 
-        const handleChatSend = () => {
-            if (!chatText.trim()) return;
-            const tagString = selectedTags.length > 0 ? selectedTags.join(' ') : null;
-            onSave(child.id, chatText, tagString);
-            setChatText('');
-            setSelectedTags([]);
-            setProgramSelectPopover(null);
-        };
+        const chatSubmissionRef = useRef(null);
+        if (!chatSubmissionRef.current) {
+            chatSubmissionRef.current = createChatSubmission({
+                getDraft: () => ({ ...chatDraftRef.current, composing: chatComposingRef.current }),
+                save: draft => chatSaveRef.current(draft.childId, draft.text, draft.tags.length ? draft.tags.join(' ') : null,
+                    { date: draft.date, officeId: draft.officeId }),
+                onPending: setIsChatSending,
+                onSuccess: draft => {
+                    // A completed send must not erase text typed while it was saving,
+                    // or a different child's draft after a panel switch.
+                    if (sameChatDraft(chatDraftRef.current, draft)) {
+                        setChatText('');
+                        setSelectedTags([]);
+                        setProgramSelectPopover(null);
+                    }
+                    setChatSendError('');
+                },
+                onError: error => {
+                    console.error('[Chat] Save failed; keeping draft:', error);
+                    setChatSendError('保存できませんでした。入力内容は残しています。通信状態を確認して再送してください。');
+                }
+            });
+        }
+        const handleChatSend = () => chatSubmissionRef.current();
 
         const handleChatEditSave = (msgId) => {
             if (!editChatContent.trim()) return;
@@ -257,6 +286,8 @@ export default function MemoPanel({
         };
 
         const handleClearChatText = () => {
+            if (isChatSending) return;
+            if (!window.confirm('入力中の文章と選択タグを削除しますか？')) return;
             setChatText('');
             setSelectedTags([]);
             setProgramSelectPopover(null);
@@ -363,6 +394,7 @@ export default function MemoPanel({
 
     // 入力を完了して保存（赤色ボタン・書き終えたかの確認ダイアログ付き）
     const handleSaveCompleted = (completedStatus = true) => {
+        if (hasConflict || hydratedDraftScope !== draftScope) return;
         if (completedStatus) {
             const childDisplayName = child?.lastName ? `${child.lastName} ${child.firstName}` : (child?.name || '児童');
             const ok = window.confirm(`【${childDisplayName}】のツリー通信の入力を完了として保存します。\n\n本当に通信を書き終えましたか？`);
@@ -396,12 +428,13 @@ export default function MemoPanel({
     };
 
     // ロード時に初期設定
-    const [prevChildId, setPrevChildId] = useState(null);
+    const [prevDraftScope, setPrevDraftScope] = useState(null);
     const skipSaveRef = useRef(false);
 
     useEffect(() => {
-        const isChildChanged = child?.id !== prevChildId;
-        setPrevChildId(child?.id);
+        if (!child?.id) return;
+        const isChildChanged = draftScope !== prevDraftScope;
+        setPrevDraftScope(draftScope);
 
         if (isChildChanged) {
             skipSaveRef.current = true;
@@ -416,13 +449,19 @@ export default function MemoPanel({
             // ── 手元ボード（LocalStorage）からの自動復元チェック ──
             if (child?.id) {
                 try {
-                    const savedDraftStr = localStorage.getItem(getDraftKey(child.id));
+                    const savedDraftStr = localStorage.getItem(getDraftKey(child.id)) ||
+                        localStorage.getItem(`tree_draft_${draftDate}_${child.id}`);
                     if (savedDraftStr) {
                         const savedDraft = JSON.parse(savedDraftStr);
+                        if (savedDraft.scope && savedDraft.scope !== draftScope) throw new Error('Draft context mismatch');
                         // ツリー通信(D)は1人が執筆するため手元ボードから最優先で復元！
                         if (savedDraft.D !== undefined && savedDraft.D !== dbD && savedDraft.D.trim()) {
                             console.log(`[Draft Board] Restored local draft for child: ${child.name || child.id}`);
                             initialD = savedDraft.D;
+                            if (treeDraftConflicts(savedDraft, dbD)) {
+                                setHasConflict(true);
+                                setConflictingDbText(dbD);
+                            }
                         }
                         if (savedDraft.chatText !== undefined) {
                             setChatText(savedDraft.chatText);
@@ -446,11 +485,12 @@ export default function MemoPanel({
                 }
             }
 
-            initialTextRef.current = initialD;
+            initialTextRef.current = dbD;
             setTreeContent(initialD);
 
             initialFutureTextRef.current = initialFuture;
             setFuturePlanContent(initialFuture);
+            setHydratedDraftScope(draftScope);
         } else {
             const isSavedBySelf = currentStaffName && result?.staffName === currentStaffName;
             const dbVal = result?.D || '';
@@ -483,7 +523,7 @@ export default function MemoPanel({
                 initialFutureTextRef.current = dbFuture;
             }
         }
-    }, [child, result, prevChildId, treeContent, futurePlanContent, currentStaffName]);
+    }, [child, result, prevDraftScope, draftScope, treeContent, futurePlanContent, currentStaffName]);
 
     // ── 外部アプリ連携: tree_communications ドキュメントのリアルタイム監視 ──
     useEffect(() => {
@@ -513,7 +553,7 @@ export default function MemoPanel({
 
     // ── 端末内LocalStorageへのリアルタイム即時バックアップ（手元ボードへの書き込み：ツリー通信のみ） ──
     useEffect(() => {
-        if (!child?.id) return;
+        if (!child?.id || hydratedDraftScope !== draftScope) return;
         
         if (skipSaveRef.current) {
             skipSaveRef.current = false;
@@ -526,6 +566,8 @@ export default function MemoPanel({
                     D: treeContent,
                     chatText: chatText,
                     selectedTags: selectedTags,
+                    scope: draftScope,
+                    baseD: initialTextRef.current,
                     updatedAt: Date.now()
                 }));
             } catch (e) {
@@ -534,11 +576,11 @@ export default function MemoPanel({
         } else {
             clearDraft(child.id);
         }
-    }, [treeContent, chatText, selectedTags, child?.id]);
+    }, [treeContent, chatText, selectedTags, child?.id, draftScope, hydratedDraftScope]);
 
     // クラウドへの自動同期 (2000ms: タイピング一段落時に安全にクラウドへ反映)
     useEffect(() => {
-        if (!child?.id || hasConflict) return;
+        if (!child?.id || hasConflict || hydratedDraftScope !== draftScope) return;
         const currentD = result?.D || '';
         
         if (treeContent !== currentD) {
@@ -550,10 +592,10 @@ export default function MemoPanel({
             }, 2000);
             return () => clearTimeout(timer);
         }
-    }, [treeContent, child?.id, onSaveTree, result, hasConflict]);
+    }, [treeContent, child?.id, onSaveTree, result, hasConflict, draftScope, hydratedDraftScope]);
 
     useEffect(() => {
-        if (!child?.id) return;
+        if (!child?.id || hasConflict || hydratedDraftScope !== draftScope) return;
         const currentFuture = result?.futurePlan || '';
         
         if (futurePlanContent !== currentFuture) {
@@ -565,7 +607,7 @@ export default function MemoPanel({
             }, 800);
             return () => clearTimeout(timer);
         }
-    }, [futurePlanContent, child?.id, onSaveTree, result]);
+    }, [futurePlanContent, child?.id, onSaveTree, result, hasConflict, draftScope, hydratedDraftScope]);
 
 
     // 児童が選択されていない場合は非表示
@@ -599,8 +641,8 @@ export default function MemoPanel({
                     </div>
                     <div className="truncate">
                         <h3 className="font-black text-sm md:text-base leading-none drop-shadow-md truncate">{child.name}</h3>
-                        <p className="text-[7px] md:text-[8px] font-black opacity-90 mt-1 uppercase tracking-[0.2em] leading-none">
-                            {headerTitle}
+                        <p className="text-[10px] font-bold opacity-90 mt-1 leading-snug">
+                            {headerTitle} · {draftDate}
                         </p>
                     </div>
                 </div>
@@ -934,7 +976,7 @@ export default function MemoPanel({
                                             <span>⚠️ 同時編集による競合を検知しました</span>
                                         </div>
                                         <p className="text-[10px] font-bold leading-normal text-amber-700">
-                                            他ユーザーがこのツリー通信を保存しました。どちらの入力を残すか選択してください。
+                                            {draftDate} の保存済み本文と下書きが異なります。自動保存を停止しています。内容を確認して選択してください。
                                         </p>
                                         <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-1">
                                             <div className="p-2.5 bg-white border border-amber-100 rounded-xl flex flex-col gap-1">
@@ -954,7 +996,7 @@ export default function MemoPanel({
                                                 </button>
                                             </div>
                                             <div className="p-2.5 bg-white border border-amber-100 rounded-xl flex flex-col gap-1">
-                                                <span className="text-[9px] font-black text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded-full w-fit">他ユーザーの内容（データベース側）</span>
+                                                <span className="text-[9px] font-black text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded-full w-fit">保存済みの内容</span>
                                                 <p className="text-[10px] text-slate-700 whitespace-pre-wrap break-all font-medium bg-slate-50 p-1.5 rounded-lg border border-slate-100 min-h-[45px] max-h-[80px] overflow-y-auto">{conflictingDbText || '（空）'}</p>
                                                 <button
                                                     type="button"
@@ -966,7 +1008,7 @@ export default function MemoPanel({
                                                     }}
                                                     className="mt-1 w-full py-1 bg-slate-600 hover:bg-slate-700 text-white rounded-lg text-[9px] font-black shadow-sm transition-all active:scale-95 text-center"
                                                 >
-                                                    他ユーザーの内容を取り込む
+                                                    保存済みの内容を使う
                                                 </button>
                                             </div>
                                         </div>
@@ -1405,13 +1447,14 @@ export default function MemoPanel({
                             })}
                         </div>
 
+                        {chatSendError && <p role="alert" className="text-xs font-bold text-red-700">{chatSendError}</p>}
                         {/* Input Area: [削除ボタン] [textarea] [送信ボタン] */}
                         <div className="flex items-end gap-2 w-full">
                             {/* 削除ボタン（文字入力欄の左に常設） */}
                             <button
                                 type="button"
                                 onClick={handleClearChatText}
-                                disabled={!chatText && selectedTags.length === 0}
+                                disabled={isChatSending || (!chatText && selectedTags.length === 0)}
                                 className={`h-12 w-11 rounded-xl border flex flex-col items-center justify-center gap-0.5 transition-all flex-shrink-0 cursor-pointer ${
                                     chatText || selectedTags.length > 0
                                         ? 'bg-white border-slate-200 text-slate-500 hover:text-red-500 hover:bg-red-50 hover:border-red-200 active:scale-90 shadow-sm'
@@ -1428,18 +1471,26 @@ export default function MemoPanel({
                                     id="guide-chat-textarea"
                                     value={chatText}
                                     onChange={(e) => setChatText(e.target.value)}
-                                    onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleChatSend(); }}
+                                    onCompositionStart={() => { chatComposingRef.current = true; }}
+                                    onCompositionEnd={() => { chatComposingRef.current = false; }}
+                                    onKeyDown={(e) => {
+                                        if (!chatComposingRef.current && isChatSendShortcut(e)) {
+                                            e.preventDefault();
+                                            handleChatSend();
+                                        }
+                                    }}
                                     placeholder="チャットメモを入力（スタッフ間共有用）..."
                                     className="w-full min-h-[90px] max-h-[150px] p-4 text-[14px] bg-red-50/10 border-2 border-red-100/50 rounded-2xl outline-none focus:border-red-500 focus:bg-white focus:ring-4 focus:ring-red-50 transition-all shadow-inner leading-relaxed resize-none font-medium text-slate-800"
                                 />
                             </div>
                             <button 
                                 onClick={handleChatSend}
-                                disabled={!chatText.trim()}
+                                disabled={isChatSending || !chatText.trim()}
+                                title={isChatSending ? '保存中（入力内容を保持しています）' : 'チャットメモを送信'}
                                 className="h-12 w-12 bg-red-500 hover:bg-red-600 text-white rounded-xl shadow-lg transition-all active:scale-90 disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none flex items-center justify-center flex-shrink-0 cursor-pointer"
                                 type="button"
                             >
-                                <Send className="w-5 h-5" />
+                                {isChatSending ? <span className="text-[10px] font-bold">保存中</span> : <Send className="w-5 h-5" />}
                             </button>
                         </div>
                     </div>

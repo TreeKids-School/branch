@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { localDateString } from '../utils/reportScope';
 
 export default function CalendarModal({ show, onClose, selectedDate, setSelectedDate, existingReportDates, onRebuild }) {
     const [viewDate, setViewDate] = useState(new Date());
@@ -30,7 +31,7 @@ export default function CalendarModal({ show, onClose, selectedDate, setSelected
     const month = viewDate.getMonth();
     const firstDay = new Date(year, month, 1).getDay();
     const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = localDateString();
 
     const days = [];
     for (let i = 0; i < firstDay; i++) days.push(<div key={`b${i}`} className="aspect-square" />);
@@ -75,7 +76,7 @@ export default function CalendarModal({ show, onClose, selectedDate, setSelected
                             <button 
                                 onClick={() => {
                                     setViewDate(new Date());
-                                    const todayStr = new Date().toISOString().split('T')[0];
+                                    const todayStr = localDateString();
                                     setSelectedDate(todayStr);
                                     onClose();
                                 }}

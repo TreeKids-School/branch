@@ -163,9 +163,14 @@
     window.__app_id = 'branch-netlify';
   </script>
 
-  <script type="text/babel" data-presets="react">
+  <script>
+    Babel.registerPreset('react-classic', {
+      presets: [[Babel.availablePresets.react, { runtime: 'classic' }]]
+    });
+  </script>
+  <script type="text/babel" data-presets="react-classic">
     // --- UMD Globals Setup ---
-    const { useState, useEffect, useCallback } = React;
+    const { useState, useEffect, useCallback, useRef } = React;
     const { createRoot } = ReactDOM;
 
     // Initialize Firebase
@@ -319,7 +324,7 @@
       Users, Clock, FileText, MessageSquare, UsersRound, Send, Loader2, Copy, Check,
       PlusCircle, Trash2, ClipboardCheck, RefreshCw, BookOpen, Coffee, Activity, Smile, Cloud, Clipboard, ClipboardList,
       ShieldCheck, Printer, FileSpreadsheet, Sparkles, Calendar, X, ChevronLeft, ChevronRight, Settings, LogOut,
-      Archive, RotateCcw
+      Archive, RotateCcw, Upload, CheckCircle2, AlertTriangle, UserCheck, ChevronDown, ChevronUp, Plus
     } = Lucide;
 
     // --- App Code ---

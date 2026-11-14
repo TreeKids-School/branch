@@ -429,6 +429,8 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
         console.error(`[Firestore Error] Failed during action: ${action} on project: ${projectId}`, e);
         setConnectionStatus?.('offline');
         setLastError?.(e.message || 'Network Error');
+        // Confirmed chat sends must not masquerade as success via a local fallback.
+        if (payload.requireCloud) throw e;
         return performLocalAction(payload);
     }
 };

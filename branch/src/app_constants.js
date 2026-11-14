@@ -1,6 +1,6 @@
 ﻿// ── App Constants ─────────────────────────────────────────────────────────────
 
-export const APP_VERSION = '26.09.29.5';
+export const APP_VERSION = '26.11.14.1';
 
 export const DAILY_LIMIT = 20;
 
@@ -134,6 +134,37 @@ export const UPDATE_TOUR_STEPS = [
 ];
 
 export const UPDATE_HISTORY = [
+    {
+        version: '26.11.14.1',
+        date: '2026-11-14',
+        title: '記録の日付ずれ防止と入力内容の保護',
+        items: [
+            {
+                id: 'fix-report-date-isolation',
+                title: '別の日付の記録を上書きする問題を修正',
+                badge: 'fix',
+                location: '業務一覧・ツリー通信・チャットメモ',
+                action: '日付や事業所を切り替えたとき',
+                description: '記録と下書きを日付・事業所ごとに分離しました。切替前の保存や読み込みが遅れて完了しても、別の日の内容へ反映しません。古い下書きと保存済み本文が異なる場合は自動上書きを停止します。すでに上書きされた記録を自動復元する変更ではありません。'
+            },
+            {
+                id: 'fix-chat-draft-protection',
+                title: 'チャットメモの入力内容を保存成功まで保持',
+                badge: 'fix',
+                location: 'チャットメモの入力欄',
+                action: 'メモの送信・日本語変換中のキー操作',
+                description: '保存に失敗したときも入力内容を残してエラーを表示します。保存中に追加した文章の消去、日本語変換中の誤送信、二重送信を防止しました。入力欄の削除時には確認を表示します。'
+            },
+            {
+                id: 'fix-edit-lock-feedback',
+                title: '編集ロックの表示と事業所選択を改善',
+                badge: 'fix',
+                location: '業務一覧・画面上部',
+                action: '編集開始時と事業所の選択',
+                description: '通信エラーや利用上限超過を他ユーザーの編集中として表示しないよう修正し、期限切れロックの表示も自動更新します。事業所選択はタイトル横の一つに統一しました。'
+            }
+        ]
+    },
     {
         version: '26.09.29.5',
         date: '2026-09-29',

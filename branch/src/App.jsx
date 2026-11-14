@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import {
     PlusCircle, MessageSquare, Send, FileSpreadsheet, Printer,
     Trash2, Clock, CheckCircle2, AlertCircle, Loader2,
-    ChevronDown, ChevronUp, ChevronLeft, ChevronRight, FileText, LayoutPanelLeft, UserCheck,
+    ChevronDown, ChevronUp, ChevronLeft, ChevronRight, FileText, UserCheck,
     FileEdit, X, Calendar as CalendarIcon, Settings, LogOut, HelpCircle, Menu,
     Copy, Check, ClipboardList, ClipboardCheck, History, Plus, Lock, Sparkles
 } from 'lucide-react';
@@ -13,7 +13,7 @@ import HelpGuide from './components/HelpGuide';
 import Login from './components/Login';
 import { auth, firestore } from './firebase';
 import { onAuthStateChanged, signOut, signInWithEmailAndPassword } from 'firebase/auth';
-import { doc, onSnapshot, setDoc, updateDoc, deleteField, runTransaction } from 'firebase/firestore';
+import { doc, onSnapshot, setDoc, updateDoc, deleteField, runTransaction, FieldPath } from 'firebase/firestore';
 import { callStorage } from './hooks/useStorage';
 import { APP_VERSION, STAFF_OPTIONS, parseForceSheet, buildForceSheet, getStaffInstruction, getRoleFromPost } from './app_constants';
 import { defaultPrompts } from './constants/defaultPrompts';
@@ -33,6 +33,15 @@ import { printAllDocuments, GROUP1_ITEMS, GROUP2_ITEMS } from './utils/print';
 import { toCSV } from './utils/csv';
 import { applyOfficeTheme } from './utils/themeUtils';
 import { findGreetingTemplateForStaff, checkHasGreeting } from './utils/greetingUtils';
+import { createEditLockStore, foreignLock, lockErrorMessage } from './utils/editLocks';
+import { localDateString, reportScopeKey, createReportBoundary, assertReportWritable, appendConfirmedMessage } from './utils/reportScope';
+
+const editLocks = createEditLockStore({
+    transact: callback => runTransaction(firestore, callback),
+    reportRef: reportId => doc(firestore, 'reports', reportId),
+    fieldPath: childId => new FieldPath('activeLocks', childId),
+    deleteValue: deleteField
+});
 
 
 
@@ -83,7 +92,7 @@ export default function App() {
     // 1. All States (Restored and gathered at the very top)
     const [user, setUser] = useState(null);
     const [authLoading, setAuthLoading] = useState(true);
-    const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
+    const [selectedDate, setSelectedDate] = useState(localDateString);
     const [children, setChildren] = useState([]);
     const [toast, setToast] = useState(null);
     const [results, setResults] = useState({});
@@ -205,9 +214,18 @@ export default function App() {
     const [activeLocks, setActiveLocks] = useState({});
     const [lockingChildId, setLockingChildId] = useState(null);
     const prevSelectedChildIdRef = useRef(null);
-    const lockedReportIdRef = useRef(null);
+    const heldLocksRef = useRef(new Map());
+    const [lockClock, setLockClock] = useState(Date.now);
     const justAcquiredLockRef = useRef(null);
     const activeSavePromiseRef = useRef(Promise.resolve());
+    const reportBoundaryRef = useRef(createReportBoundary());
+    const reportKey = reportScopeKey(selectedDate, selectedOffice?.id, user?.uid);
+    const reportToken = reportBoundaryRef.current.select(reportKey);
+    const [loadedReportToken, setLoadedReportToken] = useState(null);
+    const [reportReadError, setReportReadError] = useState(null);
+    const reportReady = loadedReportToken === reportToken;
+    const [panelReportToken, setPanelReportToken] = useState(null);
+    const requireCurrentReport = () => assertReportWritable(reportBoundaryRef.current, reportToken, loadedReportToken);
 
     const getReportId = useCallback(() => {
         if (!selectedOffice) return selectedDate;
@@ -248,17 +266,19 @@ export default function App() {
         return palette[Math.abs(hash) % palette.length];
     }, [staffList]);
 
-    const getChildLockOwner = useCallback((childId) => {
-        const lock = activeLocks[childId];
-        if (!lock) return null;
+    // Firestore does not emit a snapshot just because a lease's time has elapsed.
+    useEffect(() => {
         const now = Date.now();
-        if (lock.expiresAt && lock.expiresAt > now) {
-            if (lock.userId !== user?.uid) {
-                return lock;
-            }
-        }
-        return null;
-    }, [activeLocks, user]);
+        const expirations = [...Object.values(activeLocks), globalImportLock]
+            .map(lock => lock?.expiresAt).filter(expiresAt => expiresAt > now);
+        if (!expirations.length) return;
+        const timer = setTimeout(() => setLockClock(Date.now()), Math.min(...expirations) - now + 20);
+        return () => clearTimeout(timer);
+    }, [activeLocks, globalImportLock, lockClock]);
+
+    const getChildLockOwner = useCallback((childId) => {
+        return foreignLock(activeLocks[childId], user?.uid);
+    }, [activeLocks, user?.uid, lockClock]);
 
     const isChildLocked = useCallback((childId) => {
         return !!getChildLockOwner(childId);
@@ -266,77 +286,43 @@ export default function App() {
 
     // Acquire lock using a Firestore Transaction to prevent race conditions on multi-terminal access
     const acquireLock = useCallback(async (childId) => {
-        if (!user || !selectedOffice) return false;
+        if (!user) throw Object.assign(new Error('Not signed in'), { code: 'unauthenticated' });
+        if (!selectedOffice) throw Object.assign(new Error('No office selected'), { code: 'office-required' });
         const reportId = getReportId();
-        const docRef = doc(firestore, 'reports', reportId);
-        
-        try {
-            const success = await runTransaction(firestore, async (transaction) => {
-                const docSnap = await transaction.get(docRef);
-                const data = docSnap.exists() ? docSnap.data() : {};
-                const currentLocks = data.activeLocks || {};
-                const lock = currentLocks[childId];
-                const now = Date.now();
-                
-                if (lock && lock.expiresAt > now && lock.userId !== user.uid) {
-                    // Locked by someone else
-                    return false;
-                }
-                
-                const staffName = getCurrentStaffName();
-                const expiresAt = Date.now() + 5 * 60 * 1000; // 5 min expiry
-                
-                const newLock = {
-                    userId: user.uid,
-                    userEmail: user.email || '',
-                    userName: staffName,
-                    expiresAt: expiresAt
-                };
-                
-                transaction.set(docRef, {
-                    activeLocks: {
-                        [childId]: newLock
-                    }
-                }, { merge: true });
-                return true;
-            });
-            
-            if (success) {
-                lockedReportIdRef.current = reportId;
-            }
-            return success;
-        } catch (e) {
-            console.error('Failed to acquire lock:', e);
-            return false;
+        const result = await editLocks.acquire(reportId, childId, user, getCurrentStaffName());
+        if (result.status === 'acquired') {
+            heldLocksRef.current.set(childId, { reportId, userId: user.uid });
         }
+        return result;
     }, [user, selectedOffice, getReportId, getCurrentStaffName]);
 
     // Release lock
     const releaseLock = useCallback(async (childId) => {
-        if (!user) return;
-        const reportId = lockedReportIdRef.current || getReportId();
-        const docRef = doc(firestore, 'reports', reportId);
+        const heldLock = heldLocksRef.current.get(childId);
+        if (!heldLock) return;
         
         try {
             // Wait for any active save operations to complete first
             console.log('[Lock Release] Waiting for pending saves to complete before releasing lock for child:', childId);
-            await activeSavePromiseRef.current;
+            try {
+                await activeSavePromiseRef.current;
+            } catch (error) {
+                console.error('Save failed before lock release:', error);
+            }
             console.log('[Lock Release] Pending saves completed. Releasing lock now.');
             
-            await updateDoc(docRef, {
-                [`activeLocks.${childId}`]: deleteField()
-            });
-            if (lockedReportIdRef.current === reportId) {
-                lockedReportIdRef.current = null;
+            await editLocks.release(heldLock.reportId, childId, heldLock.userId);
+            if (heldLocksRef.current.get(childId) === heldLock) {
+                heldLocksRef.current.delete(childId);
             }
         } catch (e) {
             console.log('Failed to release lock:', e.message);
         }
-    }, [user, getReportId]);
+    }, []);
 
     // Handle opening a child's memo panel with pre-acquisition lock sync check
     const handleOpenChildPanel = async (childId, tab) => {
-        if (lockingChildId) return;
+        if (lockingChildId || !reportReady) return;
         
         // Quick local check first to avoid redundant transaction calls
         const lockOwner = getChildLockOwner(childId);
@@ -347,19 +333,24 @@ export default function App() {
         
         setLockingChildId(childId);
         try {
-            const success = await acquireLock(childId);
-            if (success) {
+            const result = await acquireLock(childId);
+            if (result.status === 'acquired') {
+                if (!reportBoundaryRef.current.isCurrent(reportToken)) {
+                    await releaseLock(childId);
+                    return;
+                }
+                setPanelReportToken(reportToken);
                 justAcquiredLockRef.current = childId;
                 setSelectedChildId(childId);
                 setMemoActiveTab(tab);
                 setSelectedTreeChildId(null);
                 setSelectedDocChildId(null);
             } else {
-                showToast('この児童は現在、他ユーザーが入力中のため編集できません。');
+                showToast(`${result.owner.userName || result.owner.userEmail || '他ユーザー'}が入力中のため編集できません。`);
             }
         } catch (e) {
             console.error('Lock acquisition failed:', e);
-            showToast('接続エラーによりロックの取得に失敗しました。');
+            showToast(lockErrorMessage(e));
         } finally {
             setLockingChildId(null);
         }
@@ -413,6 +404,11 @@ export default function App() {
 
     const handleDateChange = (newDateStr) => {
         if (newDateStr === selectedDate) return;
+        setSelectedChildId(null);
+        setSelectedTreeChildId(null);
+        setSelectedDocChildId(null);
+        setIsPanelClosing(false);
+        setLastPanelData(null);
         const current = new Date(selectedDate);
         const next = new Date(newDateStr);
         setSlideDirection(next > current ? 'right' : 'left');
@@ -464,6 +460,7 @@ export default function App() {
     const handlePanelClose = () => {
         setIsPanelClosing(true);
         setTimeout(() => {
+            if (!reportBoundaryRef.current.isCurrent(reportToken)) return;
             setSelectedChildId(null);
             setSelectedTreeChildId(null);
             setSelectedDocChildId(null);
@@ -567,7 +564,10 @@ export default function App() {
 
     // 1. Data Fetching Callback
     const fetchDailyData = useCallback(async (dateString, officeId) => {
+        const requestToken = reportToken;
+        if (dateString !== selectedDate || (officeId || '') !== (selectedOffice?.id || '')) return;
         const data = await cs({ action: 'getReport', date: dateString, officeId });
+        if (!reportBoundaryRef.current.isCurrent(requestToken)) return;
         if (data && typeof data === 'object') {
             setResults(data.results || {});
             setSummaryC(data.summaryC || '');
@@ -581,9 +581,11 @@ export default function App() {
         }
         // 変更履歴は専用コレクションから読み込む（1日ごと・全員分）
         const logs = await cs({ action: 'getChangeLogs', date: dateString, officeId });
+        if (!reportBoundaryRef.current.isCurrent(requestToken)) return;
         setChangeLogs(Array.isArray(logs) ? logs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)) : []);
 
         const att = await cs({ action: 'getAttendance', date: dateString, officeId });
+        if (!reportBoundaryRef.current.isCurrent(requestToken)) return;
         const formattedAtt = {};
         if (att && typeof att === 'object') {
             Object.keys(att).forEach(staffId => {
@@ -595,7 +597,7 @@ export default function App() {
             });
         }
         setAttendance(formattedAtt);
-    }, [cs]);
+    }, [cs, reportToken, selectedDate, selectedOffice?.id]);
 
     // 1.2 Staff Attendance Change and Auto-save Handler
     const handleStaffAttendanceChange = useCallback(async (staffId, field, value) => {
@@ -755,11 +757,14 @@ export default function App() {
         if (!user || !selectedOffice) return;
 
         setIsSyncing(true);
+        let listening = true;
+        const isCurrentReport = () => listening && reportBoundaryRef.current.isCurrent(reportToken);
         const reportId = selectedOffice.id ? `${selectedOffice.id}_${selectedDate}` : selectedDate;
 
         // 1. Reports コレクションのリアルタイム同期リスナー登録
         const reportDocRef = doc(firestore, 'reports', reportId);
         const unsubscribeReport = onSnapshot(reportDocRef, (snap) => {
+            if (!isCurrentReport()) return;
             if (isSandboxMode) {
                 console.log('[Sandbox] onSnapshot update ignored');
                 return;
@@ -769,25 +774,9 @@ export default function App() {
                 setActiveLocks(data.activeLocks || {});
                 // 楽観的ローカル更新（hasPendingWrites）の場合は、入力フォーカス外れを防ぐため状態更新をスキップ
                 if (!snap.metadata.hasPendingWrites) {
-                    setResults(prevResults => {
-                        const incomingResults = data.results || {};
-                        const currentEditingId = selectedChildId || lastPanelData?.memo;
-                        if (currentEditingId && prevResults[currentEditingId]) {
-                            const localRes = prevResults[currentEditingId];
-                            const incRes = incomingResults[currentEditingId] || {};
-                            return {
-                                ...incomingResults,
-                                [currentEditingId]: {
-                                    ...incRes,
-                                    ...localRes,
-                                    D: localRes.D !== undefined && localRes.D !== '' ? localRes.D : (incRes.D || ''),
-                                    // futurePlan（今後の予定）は他アプリからも編集されるため、サーバー/外部の変更を最優先で反映
-                                    futurePlan: incRes.futurePlan !== undefined ? incRes.futurePlan : (localRes.futurePlan || '')
-                                }
-                            };
-                        }
-                        return incomingResults;
-                    });
+                    // The home view belongs to this report only. Editor drafts are
+                    // protected inside the date-scoped panel, never merged across reports.
+                    setResults(data.results || {});
                     setSummaryC(data.summaryC || '');
                     setDailyMessages(data.messages || {});
                     setChildren(Array.isArray(data.children) ? data.children : []);
@@ -807,9 +796,12 @@ export default function App() {
                     // ※ changeLogs は専用コレクションで管理するためここでは更新しない
                 }
             }
+            if (!snap.metadata.hasPendingWrites) setLoadedReportToken(reportToken);
             setIsSyncing(false);
         }, (error) => {
+            if (!isCurrentReport()) return;
             console.error("Error listening to report:", error);
+            setReportReadError({ token: reportToken, message: error.message });
             setIsSyncing(false);
         });
 
@@ -817,6 +809,7 @@ export default function App() {
         const attendanceId = selectedOffice.id ? `${selectedOffice.id}_${selectedDate}` : selectedDate;
         const attendanceDocRef = doc(firestore, 'attendance', attendanceId);
         const unsubscribeAttendance = onSnapshot(attendanceDocRef, (snap) => {
+            if (!isCurrentReport()) return;
             if (isSandboxMode) {
                 console.log('[Sandbox] onSnapshot attendance ignored');
                 return;
@@ -847,6 +840,7 @@ export default function App() {
         const logDocId = selectedOffice.id ? `${selectedOffice.id}_${selectedDate}` : selectedDate;
         const changeLogsDocRef = doc(firestore, 'changeLogs', logDocId);
         const unsubscribeChangeLogs = onSnapshot(changeLogsDocRef, (snap) => {
+            if (!isCurrentReport()) return;
             if (isSandboxMode) return;
             if (snap.exists()) {
                 const logs = snap.data().logs || [];
@@ -859,11 +853,12 @@ export default function App() {
         });
 
         return () => {
+            listening = false;
             unsubscribeReport();
             unsubscribeAttendance();
             unsubscribeChangeLogs();
         };
-    }, [selectedDate, selectedOffice, user, isSandboxMode]);
+    }, [selectedDate, selectedOffice, user, isSandboxMode, reportToken]);
 
     // 挨拶テンプレのリアルタイム同期
     useEffect(() => {
@@ -954,7 +949,18 @@ export default function App() {
         if (currentId) {
             intervalId = setInterval(() => {
                 console.log('[Lock Heartbeat] Renewing lock for child:', currentId);
-                acquireLock(currentId);
+                acquireLock(currentId).then(result => {
+                    if (!reportBoundaryRef.current.isCurrent(reportToken)) return;
+                    if (result.status === 'busy') {
+                        showToast(`${result.owner.userName || result.owner.userEmail || '他ユーザー'}が入力中のため編集を終了しました。`);
+                        setSelectedChildId(id => id === currentId ? null : id);
+                    }
+                }).catch(error => {
+                    if (!reportBoundaryRef.current.isCurrent(reportToken)) return;
+                    console.error('Failed to renew editing lock:', error);
+                    showToast(lockErrorMessage(error));
+                    setSelectedChildId(id => id === currentId ? null : id);
+                });
             }, 2 * 60 * 1000); // 2 minutes
         }
         
@@ -963,7 +969,7 @@ export default function App() {
                 clearInterval(intervalId);
             }
         };
-    }, [selectedChildId, acquireLock]);
+    }, [selectedChildId, acquireLock, reportToken]);
 
     // Handle switching selected child
     useEffect(() => {
@@ -975,6 +981,7 @@ export default function App() {
                 console.log('[Lock Switch] Releasing lock for prev child:', prevId);
                 await releaseLock(prevId);
             }
+            if (!reportBoundaryRef.current.isCurrent(reportToken) || !reportReady) return;
             if (selectedChildId) {
                 if (justAcquiredLockRef.current === selectedChildId) {
                     // Already acquired via click handler transaction, skip duplicate write
@@ -982,23 +989,37 @@ export default function App() {
                     return;
                 }
                 console.log('[Lock Switch] Acquiring lock for current child:', selectedChildId);
-                const success = await acquireLock(selectedChildId);
-                if (!success) {
-                    showToast('この児童は現在、他ユーザーが入力中のため編集できません。');
-                    setSelectedChildId(null);
+                try {
+                    const result = await acquireLock(selectedChildId);
+                    if (!reportBoundaryRef.current.isCurrent(reportToken)) return;
+                    if (result.status === 'busy') {
+                        showToast(`${result.owner.userName || result.owner.userEmail || '他ユーザー'}が入力中のため編集できません。`);
+                        setSelectedChildId(id => id === selectedChildId ? null : id);
+                    } else {
+                        setPanelReportToken(reportToken);
+                    }
+                } catch (error) {
+                    if (!reportBoundaryRef.current.isCurrent(reportToken)) return;
+                    console.error('Failed to acquire editing lock:', error);
+                    showToast(lockErrorMessage(error));
+                    setSelectedChildId(id => id === selectedChildId ? null : id);
                 }
             }
         };
         
         updateLocks();
-    }, [selectedChildId, acquireLock, releaseLock]);
+    }, [selectedChildId, acquireLock, releaseLock, reportToken, reportReady]);
 
     // Close panel and release lock when selected date or office changes
     useEffect(() => {
         setSelectedChildId(null);
         setSelectedTreeChildId(null);
         setSelectedDocChildId(null);
-    }, [selectedDate, selectedOffice]);
+        setIsPanelClosing(false);
+        setLastPanelData(null);
+        setPanelReportToken(null);
+        setShowLogModal(false);
+    }, [reportToken]);
 
     // Release lock on unmount or tab/window close
     useEffect(() => {
@@ -1137,6 +1158,8 @@ export default function App() {
     }
 
     const saveDailyData = async (date, ch, msgs, res, sum, table, global, customLogs) => {
+        requireCurrentReport();
+        if (date !== selectedDate) throw new Error('保存対象の日付が一致しません。');
         if (isSandboxMode) {
             console.log('[Sandbox] saveDailyData bypassed');
             return;
@@ -1188,6 +1211,7 @@ export default function App() {
     };
 
     const saveDailyDataGranular = async ({ childId, result, tableRow, messagesList }) => {
+        requireCurrentReport();
         setIsSyncing(true);
         
         // ── 変更ログの作成 ──
@@ -1352,6 +1376,7 @@ export default function App() {
             
             promises.push(cs({
                 action: 'updateDailyReportChildData',
+                requireCloud: messagesList !== undefined,
                 date: selectedDate,
                 officeId: selectedOffice?.id,
                 childId,
@@ -1396,6 +1421,7 @@ export default function App() {
     };
 
     const handleRestoreLog = async (log) => {
+        requireCurrentReport();
         if (!confirm(`${log.childName}の「${log.description}」を復元しますか？\n（復元前の値に書き戻されます）`)) return;
         
         setIsSyncing(true);
@@ -1850,7 +1876,11 @@ export default function App() {
         });
     };
 
-    const sendMessage = async (childId, text, tag) => {
+    const sendMessage = async (childId, text, tag, sourceContext) => {
+        requireCurrentReport();
+        if (sourceContext && (sourceContext.date !== selectedDate || (sourceContext.officeId || '') !== (selectedOffice?.id || ''))) {
+            throw new Error('入力した日付・事業所と保存先が一致しません。元の日付の下書きから再開してください。');
+        }
         const staffName = getCurrentStaffName();
         const newMsg = { 
             id: crypto.randomUUID(), 
@@ -1861,9 +1891,9 @@ export default function App() {
             tag: tag || null
         };
         const childMsgs = [...(dailyMessages[childId] || []), newMsg];
-        const newMessages = { ...dailyMessages, [childId]: childMsgs };
-        setDailyMessages(newMessages);
         await saveDailyDataGranular({ childId, messagesList: childMsgs });
+        setDailyMessages(previous => appendConfirmedMessage(previous, childId, newMsg, reportBoundaryRef.current, reportToken));
+        if (!reportBoundaryRef.current.isCurrent(reportToken)) return;
         // 【共有】タグのメッセージは共有事項（activities）に自動追記
         const tags = tag ? tag.split(' ').filter(Boolean) : [];
         if (tags.includes('【共有】')) {
@@ -1872,11 +1902,18 @@ export default function App() {
             const prefix = childName ? `[${childName}] ` : '';
             const existing = globalLog.activities || '';
             const newActivities = existing ? `${existing}\n${prefix}${text}` : `${prefix}${text}`;
-            await updateGlobalLog('activities', newActivities);
+            try {
+                await updateGlobalLog('activities', newActivities);
+            } catch (error) {
+                // The chat itself is already stored; do not offer to resend it.
+                console.error('Chat saved, but shared notice update failed:', error);
+                showToast('チャットメモは保存しましたが、共有事項への反映に失敗しました。');
+            }
         }
     };
 
     const deleteMessage = async (childId, msgId) => {
+        requireCurrentReport();
         if (!confirm('メッセージを削除しますか？')) return;
         const childMsgs = (dailyMessages[childId] || []).filter(m => m.id !== msgId);
         const newMessages = { ...dailyMessages, [childId]: childMsgs };
@@ -1885,6 +1922,7 @@ export default function App() {
     };
 
     const updateMessage = async (childId, msgId, newText, newTag) => {
+        requireCurrentReport();
         const childMsgs = (dailyMessages[childId] || []).map(m => {
             if (m.id === msgId) {
                 const updated = { ...m, text: newText };
@@ -1901,6 +1939,7 @@ export default function App() {
     };
 
     const saveResults = async (res, sum, changedChildId) => {
+        requireCurrentReport();
         setResults(res); setSummaryC(sum);
         if (changedChildId) {
             const childResult = res[changedChildId] || {};
@@ -2389,31 +2428,8 @@ export default function App() {
                         </h1>
                     </div>
 
-                    {/* Right Side: Action Buttons & Office selector (Hidden on screens below lg) */}
+                    {/* Right Side: Action Buttons (Hidden on screens below lg) */}
                     <div className="hidden lg:flex items-center gap-2 md:gap-4">
-                        {/* Office Selector Dropdown */}
-                        {offices.length > 0 && (
-                            <div className="flex items-center justify-center gap-1.5 px-3 py-1.5 bg-slate-50/80 hover:bg-tree-50 rounded-full border border-slate-100 transition-all group relative min-w-0">
-                                <LayoutPanelLeft className="w-3.5 h-3.5 text-tree-600 flex-shrink-0" />
-                                <select
-                                    value={selectedOffice?.id || ''}
-                                    onChange={(e) => {
-                                        const office = offices.find(o => o.id === e.target.value);
-                                        if (office) {
-                                            setSelectedOffice(office);
-                                            localStorage.setItem('care_pro_selected_office', JSON.stringify(office));
-                                        }
-                                    }}
-                                    className="bg-transparent font-black text-slate-700 text-[10px] md:text-xs tracking-tight border-none outline-none cursor-pointer pr-4 appearance-none text-center truncate"
-                                >
-                                    {offices.map(o => (
-                                        <option key={o.id} value={o.id}>{o.name}</option>
-                                    ))}
-                                </select>
-                                <ChevronDown className="w-3 h-3 text-slate-300 absolute right-3 pointer-events-none flex-shrink-0" />
-                            </div>
-                        )}
-
                         <div className="flex items-center gap-2 mr-2">
                             <button
                                 id="guide-add-child"
@@ -2578,9 +2594,9 @@ export default function App() {
                             {getFormattedDateWithDay(getOffsetDateString(selectedDate, 1))}
                         </button>
                     </div>
-                    {selectedDate !== new Date().toISOString().split('T')[0] && (
+                    {selectedDate !== localDateString() && (
                         <button
-                            onClick={() => handleDateChange(new Date().toISOString().split('T')[0])}
+                            onClick={() => handleDateChange(localDateString())}
                             className="text-[10px] text-tree-700 hover:text-tree-900 font-black px-3 py-1.5 bg-tree-50 hover:bg-tree-100 rounded-full transition-all active:scale-95 shadow-sm inline-flex items-center"
                         >
                             今日の日付に戻る
@@ -2591,8 +2607,17 @@ export default function App() {
 
 
 
-            <div 
+            {!reportReady && (
+                <div role="status" className="bg-white rounded-2xl p-8 text-center text-sm font-bold text-slate-500">
+                    {reportReadError?.token === reportToken ?
+                        'この日付のデータを読み込めませんでした。通信状態・利用上限を確認して再読み込みしてください。' :
+                        `${selectedDate} のデータを読み込んでいます…`}
+                </div>
+            )}
+            <div
                 key={animationKey}
+                style={reportReady ? undefined : { display: 'none' }}
+                inert={reportReady ? undefined : ''}
                 className={cn(
                     "w-full transition-all",
                     slideDirection === 'left' ? "animate-in slide-in-from-right-8" :
@@ -3706,7 +3731,7 @@ export default function App() {
             </div>
 
             {/* Floating Action Panels - Use Portal to ensure they are on top of everything */}
-            {(selectedChildId || selectedTreeChildId || selectedDocChildId || isPanelClosing) && createPortal(
+            {reportReady && panelReportToken === reportToken && (selectedChildId || selectedTreeChildId || selectedDocChildId || isPanelClosing) && createPortal(
                 <div className="fixed inset-y-0 right-0 z-[9999] w-full md:w-[540px] p-4 flex pointer-events-none">
                     <div className={cn(
                         "glass-card w-full h-full rounded-[2rem] shadow-2xl overflow-hidden flex flex-col border-white shadow-tree-100 pointer-events-auto",
@@ -3714,6 +3739,7 @@ export default function App() {
                     )} style={{ backgroundColor: 'rgba(255, 255, 255, 0.95)' }}>
                         {(selectedChildId || (isPanelClosing && lastPanelData?.memo)) && !selectedDocChildId && (
                             <MemoPanel
+                                key={`${reportKey}:${selectedChildId || lastPanelData?.memo}`}
                                 child={children.find(c => c.id === (selectedChildId || lastPanelData?.memo))}
                                 messages={dailyMessages[selectedChildId || lastPanelData?.memo] || []}
                                 tags={tags}
@@ -3723,8 +3749,13 @@ export default function App() {
                                 onUpdate={updateMessage}
                                 result={results[selectedChildId || lastPanelData?.memo] || {}}
                                 selectedDate={selectedDate}
+                                officeId={selectedOffice?.id}
                                 staffList={filteredStaffList}
-                                onSaveTree={(id, res) => saveResults({ ...results, [id]: { ...res, staffName: getCurrentStaffName() } }, summaryC, id)}
+                                onSaveTree={(id, res, sourceContext) => {
+                                    if (sourceContext?.date !== selectedDate || (sourceContext.officeId || '') !== (selectedOffice?.id || '')) return;
+                                    return saveResults({ ...results, [id]: { ...res, staffName: getCurrentStaffName() } }, summaryC, id)
+                                        .catch(error => showToast(error.message));
+                                }}
                                 onClose={handlePanelClose}
                                 activeTab={memoActiveTab}
                                 setActiveTab={setMemoActiveTab}
@@ -4268,7 +4299,7 @@ export default function App() {
             )}
 
             {/* Global Import Lock Overlay (Other terminals blocked during CSV import) */}
-            {globalImportLock && (
+            {globalImportLock && globalImportLock.expiresAt > Date.now() && (
                 <div className="fixed inset-0 z-[99999] bg-slate-950/85 backdrop-blur-md flex flex-col items-center justify-center p-6 text-white text-center select-none animate-in fade-in duration-300">
                     <div className="p-5 bg-amber-500/20 text-amber-400 rounded-3xl mb-4 border border-amber-500/30 animate-pulse">
                         <Lock className="w-12 h-12" />
