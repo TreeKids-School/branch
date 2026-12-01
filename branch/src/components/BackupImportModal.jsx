@@ -232,7 +232,7 @@ export default function BackupImportModal({
                     }
                 }
 
-                await cs({ action: 'saveReport', date, officeId, data });
+                await cs({ action: 'saveReport', date, officeId, data, baseReport: current || null });
             }
 
             const skipped = rows.length - finalActive.length;

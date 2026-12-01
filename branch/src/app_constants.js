@@ -1,6 +1,6 @@
 ﻿// ── App Constants ─────────────────────────────────────────────────────────────
 
-export const APP_VERSION = '26.11.14.1';
+export const APP_VERSION = '26.12.01.1';
 
 export const DAILY_LIMIT = 20;
 
@@ -134,6 +134,15 @@ export const UPDATE_TOUR_STEPS = [
 ];
 
 export const UPDATE_HISTORY = [
+    {
+        version: '26.12.01.1',
+        date: '2026-12-01',
+        title: 'ツリー通信の競合保護と月別照合',
+        items: [
+            { id: 'communication-conflict-protection', title: '通信本文の競合を確認して保存', badge: 'fix', location: 'ツリー通信', action: '保存済みの本文と食い違ったとき', description: '時間・担当などの変更では通信本文を書き戻しません。本文の競合時は自動上書きを止め、候補を保持して選べます。' },
+            { id: 'monthly-communication-audit', title: '全児童の1か月分をまとめて照合', badge: 'new', location: 'メニュー → 全児童の月別照合', action: '過去の記録を確認するとき', description: 'チャットメモとの一致や別日の同文、受け渡し用本文との違いを表で確認できます。データを再利用し、一致件数の比較と確認後の一日分の本文修正に対応しました。' }
+        ]
+    },
     {
         version: '26.11.14.1',
         date: '2026-11-14',

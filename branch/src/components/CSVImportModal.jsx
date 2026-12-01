@@ -451,7 +451,7 @@ export default function CSVImportModal({
                         onImportSandbox(date, officeId, updatedReport);
                     }
                 } else {
-                    await cs({ action: 'saveReport', date, data: updatedReport, officeId });
+                    await cs({ action: 'saveReport', date, data: updatedReport, officeId, baseReport: currentData || null });
 
                     // Save individual child communications
                     for (const child of currentChildren) {
@@ -461,8 +461,6 @@ export default function CSVImportModal({
 
                         const individualData = {
                             name: child.name,
-                            tree_comm_text: childResult.D || '',
-                            future_plan: childResult.futurePlan || '',
                             pickupLocation: childTable.pickupLocation || '',
                             endTime: childTable.endTime || '',
                             transportTime: childTable.transportTime || '',

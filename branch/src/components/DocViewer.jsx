@@ -1,20 +1,28 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Printer, Download, Edit2, Check, X, ChevronDown, ChevronUp, FileText, LayoutPanelLeft, MessageSquare, Info } from 'lucide-react';
 import { parseForceSheet, buildForceSheet } from '../utils/parseForceSheet';
 import { printChildDocument } from '../utils/print';
+import CommunicationConflict from './CommunicationConflict';
+import { keepConflictAlternatives } from '../utils/communicationSafety';
+import { draftScopeKey } from '../utils/reportScope';
 
 const APP_VERSION = "2.4.0"; // Placeholder
 
-export default function DocViewer({ child, result, selectedDate, onSaveResult, onClose }) {
+export default function DocViewer({ child, result, selectedDate, officeId, onSaveResult, onClose }) {
     const [editing, setEditing] = useState(false);
     const [draft, setDraft] = useState({
         D: '', B_result: '', B_plan: '', B_item: '',
         force: { learning: '', play: '', program: '', snack: '' }
     });
     const [expanded, setExpanded] = useState({ plan: true, comm: true, force: true, summary: true });
+    const editingBaseRef = useRef(result?.D || '');
+    const [conflict, setConflict] = useState(null);
+    const [saveError, setSaveError] = useState('');
+    const [saving, setSaving] = useState(false);
 
     useEffect(() => {
-        if (result) {
+        if (result && !editing) {
+            editingBaseRef.current = result.D || '';
             setDraft({
                 D: result.D || '',
                 B_result: result.B_result || '',
@@ -23,7 +31,7 @@ export default function DocViewer({ child, result, selectedDate, onSaveResult, o
                 force: parseForceSheet(result.K_sheet || ''),
             });
         }
-    }, [result, child]);
+    }, [result, child, editing]);
 
     if (!child) {
         return (
@@ -53,17 +61,34 @@ export default function DocViewer({ child, result, selectedDate, onSaveResult, o
         );
     }
 
-    const handleSave = () => {
+    const handleSave = async selection => {
+        if (saving) return;
+        const choosing = typeof selection === 'string';
         const newResult = {
             ...result,
-            D: draft.D,
+            D: choosing ? selection : draft.D,
             B_result: draft.B_result,
             B_plan: draft.B_plan,
             B_item: draft.B_item,
             K_sheet: child.forceSheet ? buildForceSheet(draft.force) : result.K_sheet,
         };
-        onSaveResult(child.id, newResult);
-        setEditing(false);
+        setSaving(true);
+        setSaveError('');
+        try {
+            const alternatives = [draft.D, conflict?.reportD, conflict?.sharedD].filter(value => typeof value === 'string');
+            if (choosing) keepConflictAlternatives(localStorage, draftScopeKey(selectedDate, officeId, child.id), alternatives);
+            await onSaveResult(child.id, newResult, {
+                baseD: choosing ? conflict.reportD : editingBaseRef.current,
+                ...(choosing ? { baseSharedD: conflict.sharedD, alternatives, patch: { D: selection } } : {})
+            });
+            setConflict(null);
+            setEditing(false);
+        } catch (error) {
+            if (error.code === 'communication-conflict') {
+                setConflict(error.details);
+                try { keepConflictAlternatives(localStorage, draftScopeKey(selectedDate, officeId, child.id), [draft.D, error.details.reportD, error.details.sharedD]); } catch { setSaveError('両方の本文を端末に保持できません。'); }
+            } else setSaveError(error.message);
+        } finally { setSaving(false); }
     };
 
     const Section = ({ title, sectionKey, icon: Icon, colorClass, children }) => (
@@ -138,7 +163,7 @@ export default function DocViewer({ child, result, selectedDate, onSaveResult, o
                 <div className="flex items-center gap-3">
                     {editing ? (
                         <>
-                            <button onClick={handleSave} className="flex items-center gap-2 px-5 md:px-10 py-3 md:py-5 bg-tree-600 text-white rounded-full text-[10px] md:text-[12px] font-black shadow-lg shadow-tree-100 hover:bg-tree-700 active:scale-95 transition-all uppercase tracking-widest">
+                            <button onClick={() => handleSave()} disabled={saving || !!conflict} className="flex items-center gap-2 px-5 md:px-10 py-3 md:py-5 bg-tree-600 text-white rounded-full text-[10px] md:text-[12px] font-black shadow-lg shadow-tree-100 hover:bg-tree-700 active:scale-95 transition-all uppercase tracking-widest">
                                 <Check className="w-4 h-4 md:w-5 md:h-5" /> <span className="hidden sm:inline">保存</span>
                             </button>
                             <button onClick={() => setEditing(false)} className="p-3 md:p-5 bg-slate-50 hover:bg-slate-100 text-slate-400 rounded-2xl transition-all shadow-sm">
@@ -163,6 +188,8 @@ export default function DocViewer({ child, result, selectedDate, onSaveResult, o
 
             {/* Content Area */}
             <div className="flex-1 overflow-y-auto custom-scrollbar p-6 md:p-10 space-y-8 md:space-y-12 pb-32 md:pb-24">
+                {conflict && <CommunicationConflict localText={draft.D} reportText={conflict.reportD} sharedText={conflict.sharedD} pending={saving} error={saveError} onChoose={handleSave} />}
+                {!conflict && saveError && <p role="alert" className="text-red-700 text-sm">{saveError}</p>}
                 <Section title="保護者様への連絡" sectionKey="comm" icon={MessageSquare} colorClass="text-wood-600">
                     <Field label="今日の様子・連絡事項" value={result.D} draftKey="D" />
                 </Section>

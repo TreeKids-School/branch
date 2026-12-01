@@ -11,6 +11,8 @@ import { firestore } from '../firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { createChatSubmission, isChatSendShortcut, sameChatDraft } from '../utils/chatSubmission';
 import { localDateString, draftScopeKey, draftStorageKey, treeDraftConflicts } from '../utils/reportScope';
+import { keepConflictAlternatives } from '../utils/communicationSafety';
+import CommunicationConflict from './CommunicationConflict';
 
 // Smart name detection helper (excluding common stop words)
 const scanForNames = (text, okWords = []) => {
@@ -97,7 +99,9 @@ export default function MemoPanel({
     const draftDate = propSelectedDate || localDateString();
     const draftScope = draftScopeKey(draftDate, officeId, child?.id);
     const [hydratedDraftScope, setHydratedDraftScope] = useState(null);
-    const onSaveTree = (childId, updates) => saveTreeForReport(childId, updates, { date: draftDate, officeId });
+    const onSaveTree = (childId, updates, context = {}) => Promise.resolve(saveTreeForReport(childId, updates, {
+        date: draftDate, officeId, baseD: initialTextRef.current, ...context
+    }));
 
     // ── 端末内下書き保護（手元ボード）用ヘルパー ──
     const getDraftKey = (childId) => {
@@ -112,15 +116,9 @@ export default function MemoPanel({
         }
     };
 
-    const handleClose = () => {
+    const handleClose = async () => {
         if (child?.id && !hasConflict && hydratedDraftScope === draftScope) {
-            const updates = {
-                ...result,
-                D: treeContent,
-                futurePlan: futurePlanContent
-            };
-            onSaveTree(child.id, updates);
-            // clearDraft(child.id); // 下書きは残す
+            if (!await saveTreeDraft({ futurePlan: futurePlanContent })) return;
         }
         onClose();
     };
@@ -318,7 +316,67 @@ export default function MemoPanel({
     // Conflict detection states
     const [hasConflict, setHasConflict] = useState(false);
     const [conflictingDbText, setConflictingDbText] = useState('');
+    const [conflictingSharedText, setConflictingSharedText] = useState(undefined);
+    const [treeSaveError, setTreeSaveError] = useState('');
+    const [treeSaving, setTreeSaving] = useState(false);
+    const [retainedVersions, setRetainedVersions] = useState([]);
     const initialTextRef = useRef('');
+    const treeSaveInFlightRef = useRef(false);
+    const pendingBodyRef = useRef(null);
+    const latestTreeRef = useRef(treeContent);
+    latestTreeRef.current = treeContent;
+
+    const retainVersions = texts => {
+        try {
+            const versions = keepConflictAlternatives(localStorage, draftScope, texts);
+            setRetainedVersions(versions);
+            return true;
+        } catch (error) {
+            setTreeSaveError('両方の本文を端末に保持できません。端末の空き容量を確認してください。本文の選択保存は停止しています。');
+            return false;
+        }
+    };
+    const receiveTreeConflict = (reportD, sharedD = undefined, localD = latestTreeRef.current) => {
+        setHasConflict(true);
+        setConflictingDbText(reportD);
+        setConflictingSharedText(sharedD);
+        retainVersions([localD, reportD, sharedD]);
+    };
+    const saveTreeDraft = async (extraPatch = {}, selection) => {
+        if (treeSaveInFlightRef.current) return false;
+        treeSaveInFlightRef.current = true;
+        setTreeSaving(true);
+        setTreeSaveError('');
+        const text = selection === undefined ? latestTreeRef.current : selection;
+        const choosing = selection !== undefined;
+        try {
+            if (choosing && !retainVersions([latestTreeRef.current, conflictingDbText, conflictingSharedText])) return false;
+            const patch = { ...extraPatch };
+            if (choosing || text !== initialTextRef.current) patch.D = text;
+            if ('D' in patch) pendingBodyRef.current = text;
+            const saved = Object.keys(patch).length ? await onSaveTree(child.id, patch, choosing ? {
+                baseD: conflictingDbText, baseSharedD: conflictingSharedText,
+                alternatives: [latestTreeRef.current, conflictingDbText, conflictingSharedText].filter(value => typeof value === 'string')
+            } : {}) : null;
+            if ('D' in patch) initialTextRef.current = saved?.D ?? text;
+            if (choosing) {
+                setTreeContent(text);
+                setHasConflict(false);
+                setConflictingDbText('');
+                setConflictingSharedText(null);
+            }
+            if (!choosing && latestTreeRef.current !== text) return false;
+            return true;
+        } catch (error) {
+            pendingBodyRef.current = null;
+            if (error.code === 'communication-conflict') receiveTreeConflict(error.details.reportD, error.details.sharedD);
+            else setTreeSaveError(error.message || '保存できませんでした。下書きは残っています。');
+            return false;
+        } finally {
+            treeSaveInFlightRef.current = false;
+            setTreeSaving(false);
+        }
+    };
 
     const detectedNames = scanForNames(treeContent, okWords);
 
@@ -393,23 +451,16 @@ export default function MemoPanel({
     };
 
     // 入力を完了して保存（赤色ボタン・書き終えたかの確認ダイアログ付き）
-    const handleSaveCompleted = (completedStatus = true) => {
+    const handleSaveCompleted = async (completedStatus = true) => {
         if (hasConflict || hydratedDraftScope !== draftScope) return;
         if (completedStatus) {
             const childDisplayName = child?.lastName ? `${child.lastName} ${child.firstName}` : (child?.name || '児童');
             const ok = window.confirm(`【${childDisplayName}】のツリー通信の入力を完了として保存します。\n\n本当に通信を書き終えましたか？`);
             if (!ok) return;
         }
-        const updates = {
-            ...result,
-            D: treeContent,
-            futurePlan: futurePlanContent,
-            isCompleted: completedStatus
-        };
-        setIsCompleted(completedStatus);
         if (child?.id) {
-            onSaveTree(child.id, updates);
-            // clearDraft(child.id); // 下書きは残す
+            if (!await saveTreeDraft({ futurePlan: futurePlanContent, isCompleted: completedStatus })) return;
+            setIsCompleted(completedStatus);
         }
         onClose();
     };
@@ -440,6 +491,9 @@ export default function MemoPanel({
             skipSaveRef.current = true;
             setHasConflict(false);
             setConflictingDbText('');
+            setConflictingSharedText(undefined);
+            setTreeSaveError('');
+            try { setRetainedVersions(JSON.parse(localStorage.getItem(`tree_conflict_versions_v1_${draftScope}`) || '[]')); } catch { setRetainedVersions([]); }
 
             const dbD = result?.D || '';
             const dbFuture = result?.futurePlan || '';
@@ -459,8 +513,7 @@ export default function MemoPanel({
                             console.log(`[Draft Board] Restored local draft for child: ${child.name || child.id}`);
                             initialD = savedDraft.D;
                             if (treeDraftConflicts(savedDraft, dbD)) {
-                                setHasConflict(true);
-                                setConflictingDbText(dbD);
+                                receiveTreeConflict(dbD, undefined, savedDraft.D);
                             }
                         }
                         if (savedDraft.chatText !== undefined) {
@@ -492,27 +545,14 @@ export default function MemoPanel({
             setFuturePlanContent(initialFuture);
             setHydratedDraftScope(draftScope);
         } else {
-            const isSavedBySelf = currentStaffName && result?.staffName === currentStaffName;
             const dbVal = result?.D || '';
             if (dbVal !== initialTextRef.current) {
-                if (isSavedBySelf) {
+                if (dbVal === pendingBodyRef.current || dbVal === treeContent) {
                     initialTextRef.current = dbVal;
-                } else if (dbVal === treeContent) {
-                    initialTextRef.current = dbVal;
-                } else if (treeContent && treeContent !== initialTextRef.current) {
-                    // 手元で入力中の場合は絶対に自動消去せず競合警告を表示
-                    setHasConflict(true);
-                    setConflictingDbText(dbVal);
-                } else if (!treeContent && dbVal) {
-                    // 手元が空でDBに内容がある場合のみ反映
-                    setTreeContent(dbVal);
-                    initialTextRef.current = dbVal;
-                } else if (treeContent && !dbVal) {
-                    // DB側が空で手元にテキストがある場合は消去をブロック
-                    console.warn('[Safety Guard] Blocked empty DB overwrite on treeContent');
+                    pendingBodyRef.current = null;
                 } else {
-                    setTreeContent(dbVal);
-                    initialTextRef.current = dbVal;
+                    // Never choose either text automatically, even for the same staff name.
+                    if (!hasConflict || conflictingDbText !== dbVal) receiveTreeConflict(dbVal);
                 }
             }
 
@@ -538,10 +578,8 @@ export default function MemoPanel({
                     setFuturePlanContent(extFuture);
                     initialFutureTextRef.current = extFuture;
                     if (onSaveTree) {
-                        onSaveTree(child.id, {
-                            ...result,
-                            futurePlan: extFuture
-                        });
+                        onSaveTree(child.id, { futurePlan: extFuture })
+                            .catch(error => setTreeSaveError(error.message));
                     }
                 }
             }
@@ -580,34 +618,29 @@ export default function MemoPanel({
 
     // クラウドへの自動同期 (2000ms: タイピング一段落時に安全にクラウドへ反映)
     useEffect(() => {
-        if (!child?.id || hasConflict || hydratedDraftScope !== draftScope) return;
+        if (!child?.id || hasConflict || treeSaveError || treeSaving || hydratedDraftScope !== draftScope) return;
         const currentD = result?.D || '';
         
         if (treeContent !== currentD) {
             const timer = setTimeout(() => {
-                onSaveTree(child.id, { 
-                    ...result, 
-                    D: treeContent
-                });
+                saveTreeDraft();
             }, 2000);
             return () => clearTimeout(timer);
         }
-    }, [treeContent, child?.id, onSaveTree, result, hasConflict, draftScope, hydratedDraftScope]);
+    }, [treeContent, child?.id, onSaveTree, result, hasConflict, treeSaveError, treeSaving, draftScope, hydratedDraftScope]);
 
     useEffect(() => {
-        if (!child?.id || hasConflict || hydratedDraftScope !== draftScope) return;
+        if (!child?.id || hasConflict || treeSaveError || hydratedDraftScope !== draftScope) return;
         const currentFuture = result?.futurePlan || '';
         
         if (futurePlanContent !== currentFuture) {
             const timer = setTimeout(() => {
-                onSaveTree(child.id, {
-                    ...result,
-                    futurePlan: futurePlanContent
-                });
+                onSaveTree(child.id, { futurePlan: futurePlanContent })
+                    .catch(error => setTreeSaveError(error.message));
             }, 800);
             return () => clearTimeout(timer);
         }
-    }, [futurePlanContent, child?.id, onSaveTree, result, hasConflict, draftScope, hydratedDraftScope]);
+    }, [futurePlanContent, child?.id, onSaveTree, result, hasConflict, treeSaveError, draftScope, hydratedDraftScope]);
 
 
     // 児童が選択されていない場合は非表示
@@ -969,51 +1002,20 @@ export default function MemoPanel({
                                         </span>
                                     )}
                                 </div>
-                                                                                                {hasConflict && (
-                                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl flex flex-col gap-1.5 text-amber-800 animate-in fade-in duration-300 mb-2">
-                                        <div className="flex items-center gap-1.5 text-[9px] font-black tracking-wider uppercase">
-                                            <span className="w-1.5 h-1.5 bg-amber-500 rounded-full animate-pulse" />
-                                            <span>⚠️ 同時編集による競合を検知しました</span>
-                                        </div>
-                                        <p className="text-[10px] font-bold leading-normal text-amber-700">
-                                            {draftDate} の保存済み本文と下書きが異なります。自動保存を停止しています。内容を確認して選択してください。
-                                        </p>
-                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mt-1">
-                                            <div className="p-2.5 bg-white border border-amber-100 rounded-xl flex flex-col gap-1">
-                                                <span className="text-[9px] font-black text-amber-800 bg-amber-100/50 px-1.5 py-0.5 rounded-full w-fit">自分の内容（編集中の下書き）</span>
-                                                <p className="text-[10px] text-slate-700 whitespace-pre-wrap break-all font-medium bg-slate-50 p-1.5 rounded-lg border border-slate-100 min-h-[45px] max-h-[80px] overflow-y-auto">{treeContent || '（空）'}</p>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        onSaveTree(child.id, { ...result, D: treeContent });
-                                                        initialTextRef.current = treeContent;
-                                                        setHasConflict(false);
-                                                        setConflictingDbText('');
-                                                    }}
-                                                    className="mt-1 w-full py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-[9px] font-black shadow-sm transition-all active:scale-95 text-center"
-                                                >
-                                                    自分の内容を強制保存
-                                                </button>
-                                            </div>
-                                            <div className="p-2.5 bg-white border border-amber-100 rounded-xl flex flex-col gap-1">
-                                                <span className="text-[9px] font-black text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded-full w-fit">保存済みの内容</span>
-                                                <p className="text-[10px] text-slate-700 whitespace-pre-wrap break-all font-medium bg-slate-50 p-1.5 rounded-lg border border-slate-100 min-h-[45px] max-h-[80px] overflow-y-auto">{conflictingDbText || '（空）'}</p>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        setTreeContent(conflictingDbText);
-                                                        initialTextRef.current = conflictingDbText;
-                                                        setHasConflict(false);
-                                                        setConflictingDbText('');
-                                                    }}
-                                                    className="mt-1 w-full py-1 bg-slate-600 hover:bg-slate-700 text-white rounded-lg text-[9px] font-black shadow-sm transition-all active:scale-95 text-center"
-                                                >
-                                                    保存済みの内容を使う
-                                                </button>
-                                            </div>
-                                        </div>
-                                    </div>
-                                )}
+                                {hasConflict && <CommunicationConflict localText={treeContent} reportText={conflictingDbText}
+                                    sharedText={conflictingSharedText} pending={treeSaving} error={treeSaveError}
+                                    onChoose={text => saveTreeDraft({}, text)} />}
+                                {!hasConflict && treeSaveError && <p role="alert" className="p-3 mb-2 bg-red-50 text-red-700 rounded-xl text-xs">{treeSaveError}</p>}
+                                {retainedVersions.length > 0 && <details className="mb-2 p-3 bg-slate-50 rounded-xl text-xs">
+                                    <summary className="cursor-pointer font-bold">この端末に残した本文を見る（{retainedVersions.length}件）</summary>
+                                    {retainedVersions.map((version, index) => <div key={index} className="mt-3 border-t pt-2">
+                                        <p className="whitespace-pre-wrap break-words max-h-32 overflow-y-auto leading-6">{version.text || '（空の本文）'}</p>
+                                        <button type="button" disabled={treeSaving} onClick={() => {
+                                            receiveTreeConflict(result?.D || '', undefined, version.text);
+                                            setTreeContent(version.text);
+                                        }} className="mt-2 text-tree-700 font-bold">この本文を候補に戻す</button>
+                                    </div>)}
+                                </details>}
                                 <div className="relative w-full min-h-[120px] flex-1 flex flex-col bg-white border-2 border-slate-100 rounded-2xl focus-within:border-tree-400 focus-within:ring-4 focus-within:ring-tree-50 transition-all shadow-inner overflow-hidden">
                                                                         {/* Highlights Overlay Layer */}
                                     <div
@@ -1026,7 +1028,8 @@ export default function MemoPanel({
                                         id="guide-tree-textarea"
                                         ref={treeTextareaRef}
                                         value={treeContent}
-                                        onChange={(e) => setTreeContent(e.target.value)}
+                                        readOnly={hasConflict && treeSaving}
+                                        onChange={(e) => { setTreeContent(e.target.value); setTreeSaveError(''); }}
                                         onScroll={handleTextareaScroll}
                                         onFocus={() => setIsFocused(true)}
                                         onBlur={() => setTimeout(() => setIsFocused(false), 500)}

@@ -28,13 +28,16 @@ import AttendanceModal from './components/AttendanceModal';
 import LogModal from './components/LogModal';
 import CSVImportModal from './components/CSVImportModal';
 import BackupImportModal from './components/BackupImportModal';
+import TreeHistoryModal from './components/TreeHistoryModal';
+import MonthlyAuditModal from './components/MonthlyAuditModal';
+import MonthlyAuditMenuButton from './components/MonthlyAuditMenuButton';
 
 import { printAllDocuments, GROUP1_ITEMS, GROUP2_ITEMS } from './utils/print';
 import { toCSV } from './utils/csv';
 import { applyOfficeTheme } from './utils/themeUtils';
-import { findGreetingTemplateForStaff, checkHasGreeting } from './utils/greetingUtils';
 import { createEditLockStore, foreignLock, lockErrorMessage } from './utils/editLocks';
 import { localDateString, reportScopeKey, createReportBoundary, assertReportWritable, appendConfirmedMessage } from './utils/reportScope';
+import { changedResultFields, metadataOnlyReport, sharedTablePatch } from './utils/communicationSafety';
 
 const editLocks = createEditLockStore({
     transact: callback => runTransaction(firestore, callback),
@@ -103,6 +106,7 @@ export default function App() {
     const [greetingTemplates, setGreetingTemplates] = useState({});
     const [okWords, setOkWords] = useState([]);
     const [showLogModal, setShowLogModal] = useState(false);
+    const [showMonthlyAudit, setShowMonthlyAudit] = useState(false);
     const [summaryC, setSummaryC] = useState('');
     const [dailyMessages, setDailyMessages] = useState({});
     const [dailyTable, setDailyTable] = useState({});
@@ -116,6 +120,7 @@ export default function App() {
     const [isAbsentExpanded, setIsAbsentExpanded] = useState(false);
     const [pressingChildId, setPressingChildId] = useState(null);
     const [statusMenuChild, setStatusMenuChild] = useState(null);
+    const [treeHistoryChild, setTreeHistoryChild] = useState(null);
 
     const longPressTimers = useRef({});
     const isPressing = useRef({});
@@ -226,6 +231,18 @@ export default function App() {
     const reportReady = loadedReportToken === reportToken;
     const [panelReportToken, setPanelReportToken] = useState(null);
     const requireCurrentReport = () => assertReportWritable(reportBoundaryRef.current, reportToken, loadedReportToken);
+
+    useEffect(() => { setShowMonthlyAudit(false); }, [user?.uid, selectedOffice?.id]);
+
+    useEffect(() => {
+        setTreeHistoryChild(null);
+        setPressingChildId(null);
+        Object.values(longPressTimers.current).forEach(clearTimeout);
+        longPressTimers.current = {};
+        isPressing.current = {};
+        hasTriggeredLongPress.current = {};
+        return () => Object.values(longPressTimers.current).forEach(clearTimeout);
+    }, [reportKey]);
 
     const getReportId = useCallback(() => {
         if (!selectedOffice) return selectedDate;
@@ -693,21 +710,7 @@ export default function App() {
         return () => unsubscribe();
     }, [fetchMasterChildren, fetchStaffNames, fetchOffices]);
 
-    // 前日以前の変更履歴を自動削除（1日1回）
-    useEffect(() => {
-        if (!user) return;
-        const today = new Date().toISOString().slice(0, 10);
-        const lastCleanup = localStorage.getItem('care_pro_changelog_cleanup_date');
-        if (lastCleanup === today) return; // 今日すでに実行済み
-        cs({ action: 'cleanupOldChangeLogs' }).then(result => {
-            localStorage.setItem('care_pro_changelog_cleanup_date', today);
-            if (result?.deleted > 0) {
-                console.log(`[ChangeLog Cleanup] ${result.deleted}件の古い変更履歴を削除しました。`);
-            }
-        }).catch(e => {
-            console.warn('[ChangeLog Cleanup] 削除に失敗:', e);
-        });
-    }, [user, cs]);
+    // Prior-day change logs are retained; opening the app never deletes them.
 
     // 2.5 Authentication Bridge (Portal integration)
     useEffect(() => {
@@ -1165,7 +1168,7 @@ export default function App() {
             return;
         }
         setIsSyncing(true);
-        const dailyData = { children: ch, messages: msgs, results: res, summaryC: sum, dailyTable: table || dailyTable, globalLog: global || globalLog, changeLogs: customLogs || changeLogs, updatedAt: new Date().toISOString() };
+        const dailyData = metadataOnlyReport({ children: ch, summaryC: sum, dailyTable: table || dailyTable, globalLog: global || globalLog, changeLogs: customLogs || changeLogs, updatedAt: new Date().toISOString() });
 
         const savePromise = (async () => {
             const promises = [];
@@ -1177,13 +1180,10 @@ export default function App() {
             for (const child of ch) {
                 if (child.isPlaceholder) continue;
 
-                const childResult = res[child.id] || {};
                 const childTable = (table || dailyTable)[child.id] || {};
 
                 const individualData = {
                     name: child.name,
-                    tree_comm_text: childResult.D || '',
-                    future_plan: childResult.futurePlan || '',
                     pickupLocation: childTable.pickupLocation || '',
                     endTime: childTable.endTime || '',
                     transportTime: childTable.transportTime || '',
@@ -1210,7 +1210,7 @@ export default function App() {
         }
     };
 
-    const saveDailyDataGranular = async ({ childId, result, tableRow, messagesList }) => {
+    const saveDailyDataGranular = async ({ childId, result, tableRow, messagesList, writeContext = {} }) => {
         requireCurrentReport();
         setIsSyncing(true);
         
@@ -1230,6 +1230,7 @@ export default function App() {
                 { key: 'K_sheet', label: 'Forceシート', prev: prevResult.K_sheet, curr: result.K_sheet }
             ];
             for (const f of fields) {
+                if (!Object.prototype.hasOwnProperty.call(result, f.key)) continue;
                 if ((f.prev || '') !== (f.curr || '')) {
                     newLogs.push({
                         id: crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2, 9),
@@ -1351,11 +1352,6 @@ export default function App() {
         }
 
         // 変更履歴を専用コレクションに保存（上限なし・全員分・日付ごとにリセット）
-        if (newLogs.length > 0) {
-            // ローカルState に即座に反映（新しい順）
-            setChangeLogs(prev => [...newLogs, ...prev]);
-        }
-
         const savePromise = (async () => {
             if (isSandboxMode) {
                 console.log('[Sandbox] saveDailyDataGranular bypassed');
@@ -1363,6 +1359,12 @@ export default function App() {
             }
             
             const promises = [];
+            let savedResult;
+            if (result !== undefined && Object.keys(result).length) {
+                savedResult = await cs({ action: 'saveChildResultPatch', requireCloud: true,
+                    date: selectedDate, officeId: selectedOffice?.id, childId, patch: result,
+                    ...writeContext });
+            }
 
             // 変更履歴は専用コレクションへ（reports ドキュメントには含めない）
             if (newLogs.length > 0) {
@@ -1380,25 +1382,16 @@ export default function App() {
                 date: selectedDate,
                 officeId: selectedOffice?.id,
                 childId,
-                result,
                 tableRow,
                 messagesList,
                 childrenList: children
             }));
 
             const childObj = children.find(c => c.id === childId);
-            if (childObj && !childObj.isPlaceholder) {
-                const childResult = result !== undefined ? result : (results[childId] || {});
-                const childTable = tableRow !== undefined ? tableRow : (dailyTable[childId] || {});
-
+            if (childObj && !childObj.isPlaceholder && tableRow !== undefined) {
                 const individualData = {
                     name: childObj.name,
-                    tree_comm_text: childResult.D || '',
-                    future_plan: childResult.futurePlan || '',
-                    pickupLocation: childTable.pickupLocation || '',
-                    endTime: childTable.endTime || '',
-                    transportTime: childTable.transportTime || '',
-                    notes: getRemarksText(childId)
+                    ...sharedTablePatch(tableRow)
                 };
 
                 promises.push(cs({
@@ -1410,11 +1403,13 @@ export default function App() {
             }
 
             await Promise.all(promises);
+            if (newLogs.length && reportBoundaryRef.current.isCurrent(reportToken)) setChangeLogs(prev => [...newLogs, ...prev]);
+            return savedResult?.result;
         })();
 
         activeSavePromiseRef.current = savePromise;
         try {
-            await savePromise;
+            return await savePromise;
         } finally {
             setIsSyncing(false);
         }
@@ -1448,8 +1443,8 @@ export default function App() {
                 const restoredResult = { ...currentResult, [log.field]: prevVal };
                 restoredResult.staffName = staffName;
                 
-                setResults(prev => ({ ...prev, [childId]: restoredResult }));
-                updatePayload.result = restoredResult;
+                updatePayload = { ...updatePayload, action: 'saveChildResultPatch',
+                    patch: { [log.field]: prevVal, staffName }, baseD: currentResult.D || '' };
             } else if (log.type === 'tableRow') {
                 const currentTableRow = dailyTable[childId] || {};
                 currVal = currentTableRow[log.field] || '';
@@ -1491,24 +1486,16 @@ export default function App() {
                 restoreValue: currVal
             };
             
-            setChangeLogs(prev => [restoreLog, ...prev]);
-            // 専用コレクションに保存
-            cs({ action: 'saveChangeLogs', date: selectedDate, officeId: selectedOffice?.id, logs: [restoreLog] });
-            
             await cs(updatePayload);
+            setChangeLogs(prev => [restoreLog, ...prev]);
+            await cs({ action: 'saveChangeLogs', date: selectedDate, officeId: selectedOffice?.id, logs: [restoreLog] });
             
-            if (childObj && !childObj.isPlaceholder) {
-                const childResult = log.type === 'result' ? updatePayload.result : (results[childId] || {});
-                const childTable = log.type === 'tableRow' ? updatePayload.tableRow : (dailyTable[childId] || {});
+            if (childObj && !childObj.isPlaceholder && log.type === 'tableRow') {
+                const childTable = updatePayload.tableRow || {};
                 
                 const individualData = {
                     name: childObj.name,
-                    tree_comm_text: childResult.D || '',
-                    future_plan: childResult.futurePlan || '',
-                    pickupLocation: childTable.pickupLocation || '',
-                    endTime: childTable.endTime || '',
-                    transportTime: childTable.transportTime || '',
-                    notes: getRemarksText(childId)
+                    ...sharedTablePatch(childTable)
                 };
                 
                 await cs({
@@ -1756,6 +1743,7 @@ export default function App() {
     };
 
     const startLongPress = (e, childId, type) => {
+        if (e.button !== 0 || e.isPrimary === false) return;
         e.persist();
         
         const targetChild = children.find(c => c.id === childId);
@@ -1778,7 +1766,7 @@ export default function App() {
                 isPressing.current[childId] = false;
                 setPressingChildId(null);
                 
-                setStatusMenuChild({ child: targetChild, currentStatus: type });
+                setTreeHistoryChild({ child: targetChild, currentStatus: type });
             }
         }, triggerTime);
     };
@@ -1792,19 +1780,17 @@ export default function App() {
         setPressingChildId(null);
     };
 
-    const handleTouchStart = (e, childId, type) => {
-        const touch = e.touches[0];
-        touchStartPos.current[childId] = { x: touch.clientX, y: touch.clientY };
+    const handleChildPointerDown = (e, childId, type) => {
+        touchStartPos.current[childId] = { x: e.clientX, y: e.clientY };
         startLongPress(e, childId, type);
     };
 
-    const handleTouchMove = (e, childId) => {
+    const handleChildPointerMove = (e, childId) => {
         if (!isPressing.current[childId]) return;
-        const touch = e.touches[0];
         const start = touchStartPos.current[childId];
         if (start) {
-            const dx = touch.clientX - start.x;
-            const dy = touch.clientY - start.y;
+            const dx = e.clientX - start.x;
+            const dy = e.clientY - start.y;
             if (Math.sqrt(dx * dx + dy * dy) > 10) {
                 cancelLongPress(e, childId);
             }
@@ -1824,39 +1810,7 @@ export default function App() {
         setDailyTable(newTable);
         await saveDailyDataGranular({ childId, tableRow: childRow });
 
-        if (!staffName) return;
-
-        // 担当スタッフの挨拶自動入力チェック
-        const currentResult = results[childId] || {};
-        const currentD = currentResult.D || '';
-
-        // すでに挨拶がある場合は入力しない
-        if (checkHasGreeting(currentD, greetingTemplates)) {
-            console.log(`[StaffAssign] Child ${childId} already has a greeting in ツリー通信. Skipping auto-insert.`);
-            return;
-        }
-
-        // スタッフの挨拶テンプレを特定
-        const staffObj = staffList.find(s => s.name === staffName || s.id === staffName) || { name: staffName };
-        const template = findGreetingTemplateForStaff(staffObj, greetingTemplates, staffList);
-
-        if (!template || !template.trim()) {
-            console.log(`[StaffAssign] No greeting template for staff ${staffName}.`);
-            return;
-        }
-
-        // ツリー通信に挨拶を自動入力（既存テキストがある場合は先頭に改行区切りで結合、空ならそのままセット）
-        const newD = currentD.trim() ? `${template.trim()}\n\n${currentD.trim()}` : template;
-        const updatedResults = {
-            ...results,
-            [childId]: {
-                ...currentResult,
-                D: newD,
-                staffName: staffName
-            }
-        };
-        await saveResults(updatedResults, summaryC, childId);
-        console.log(`[StaffAssign] Auto-inserted greeting template for ${staffName} into child ${childId}`);
+        // Changing an assigned staff member must not edit the communication body.
     };
 
     const removeChild = async (id) => {
@@ -1938,14 +1892,16 @@ export default function App() {
         await saveDailyDataGranular({ childId, messagesList: childMsgs });
     };
 
-    const saveResults = async (res, sum, changedChildId) => {
+    const saveResults = async (res, sum, changedChildId, writeContext = {}) => {
         requireCurrentReport();
-        setResults(res); setSummaryC(sum);
         if (changedChildId) {
-            const childResult = res[changedChildId] || {};
-            await saveDailyDataGranular({ childId: changedChildId, result: childResult });
+            const previous = results[changedChildId] || {};
+            const patch = writeContext.patch || changedResultFields(previous, res[changedChildId] || {});
+            if (!Object.keys(patch).length) return previous;
+            return saveDailyDataGranular({ childId: changedChildId, result: patch,
+                writeContext: { baseD: previous.D || '', ...writeContext } });
         } else {
-            await saveDailyData(selectedDate, children, dailyMessages, res, sum, dailyTable, globalLog);
+            throw new Error('通信本文の一括保存はできません。児童ごとの編集画面で確認してください。');
         }
     };
 
@@ -2531,6 +2487,8 @@ export default function App() {
                         </div>
 
                         <div className="w-px h-6 bg-slate-200 hidden md:block" />
+
+                        <MonthlyAuditMenuButton onOpen={() => setShowMonthlyAudit(true)} disabled={!user || !selectedOffice?.id} />
 
                         <div className="flex flex-col items-end gap-0.5">
                             <div className="flex items-center gap-1">
@@ -3315,29 +3273,24 @@ export default function App() {
                                                                             setShowAddChildModal(true);
                                                                         }
                                                                     }}
-                                                                    onMouseDown={(e) => {
-                                                                        if (!isPlaceholder && !isLocked && !lockingChildId) startLongPress(e, child.id, 'regular');
+                                                                    onPointerDown={(e) => {
+                                                                        if (!isPlaceholder) handleChildPointerDown(e, child.id, 'regular');
                                                                     }}
-                                                                    onMouseUp={(e) => {
+                                                                    onPointerUp={(e) => {
                                                                         if (!isPlaceholder) cancelLongPress(e, child.id);
                                                                     }}
-                                                                    onMouseLeave={(e) => {
+                                                                    onPointerLeave={(e) => {
                                                                         if (!isPlaceholder) cancelLongPress(e, child.id);
                                                                     }}
-                                                                    onTouchStart={(e) => {
-                                                                        if (!isPlaceholder && !isLocked && !lockingChildId) handleTouchStart(e, child.id, 'regular');
+                                                                    onPointerMove={(e) => {
+                                                                        if (!isPlaceholder) handleChildPointerMove(e, child.id);
                                                                     }}
-                                                                    onTouchMove={(e) => {
-                                                                        if (!isPlaceholder) handleTouchMove(e, child.id);
-                                                                    }}
-                                                                    onTouchEnd={(e) => {
-                                                                        if (!isPlaceholder) cancelLongPress(e, child.id);
-                                                                    }}
+                                                                    onPointerCancel={(e) => cancelLongPress(e, child.id)}
                                                                     onContextMenu={(e) => {
                                                                         if (!isPlaceholder) e.preventDefault();
                                                                     }}
-                                                                    disabled={!isPlaceholder && (isLocked || !!lockingChildId)}
-                                                                    className={`flex-1 text-left transition-colors flex flex-col min-w-0 longpress-safe select-none ${isLocked ? 'text-slate-400 cursor-not-allowed' : isPlaceholder ? 'text-slate-300 cursor-pointer hover:text-tree-600 hover:bg-slate-50/50' : 'hover:text-tree-600'}`}>
+                                                                    title={isPlaceholder ? '児童を追加' : 'クリックで編集・長押しでツリー通信の履歴'}
+                                                                    className={`flex-1 text-left transition-colors flex flex-col min-w-0 longpress-safe select-none ${isLocked ? 'text-slate-400' : isPlaceholder ? 'text-slate-300 cursor-pointer hover:text-tree-600 hover:bg-slate-50/50' : 'hover:text-tree-600'}`}>
                                                                     <span className="whitespace-nowrap font-black block text-sm md:text-base flex items-center gap-1.5">
                                                                         {lockingChildId === child.id && <Loader2 className="w-3.5 h-3.5 animate-spin text-tree-600" />}
                                                                         {child.lastName ? `${child.lastName} ${child.firstName}` : (child.name || '名称未設定')}
@@ -3437,32 +3390,6 @@ export default function App() {
                                                 <td className={`p-2 border-r border-slate-100/50 align-top ${isLocked ? 'bg-slate-100/40' : ''} ${activeTableTab === 'copy' ? 'table-cell' : 'hidden'} lg:table-cell`}>
                                                     {!isPlaceholder && (
                                                         <div className="flex flex-col gap-2">
-                                                            {/* ツリー通信テキスト表示（約5行で頭打ち・枠内スクロール） */}
-                                                            <div
-                                                                className={`custom-scrollbar-thin text-[10px] md:text-[12px] leading-relaxed whitespace-pre-wrap break-all cursor-pointer hover:bg-slate-50/50 rounded-lg p-1 transition-all min-h-[20px] max-h-[85px] md:max-h-[100px] overflow-y-auto ${results[child.id]?.D?.trim() ? 'text-slate-600 font-medium' : 'text-slate-300 italic'}`}
-                                                                onPointerDown={(e) => {
-                                                                    e.currentTarget.dataset.tapX = e.clientX;
-                                                                    e.currentTarget.dataset.tapY = e.clientY;
-                                                                }}
-                                                                onPointerUp={(e) => {
-                                                                    // スクロール操作（指やマウスを動かした場合）は編集パネルを開かない
-                                                                    const startX = e.currentTarget.dataset.tapX;
-                                                                    const startY = e.currentTarget.dataset.tapY;
-                                                                    delete e.currentTarget.dataset.tapX;
-                                                                    delete e.currentTarget.dataset.tapY;
-                                                                    if (startX === undefined || startY === undefined) return;
-                                                                    if (Math.abs(e.clientX - Number(startX)) > 8 || Math.abs(e.clientY - Number(startY)) > 8) return;
-
-                                                                    if (isLocked) {
-                                                                        showToast(`${lockOwner.userName || lockOwner.userEmail || '他ユーザー'}が入力中のため編集できません。`);
-                                                                        return;
-                                                                    }
-                                                                    if (lockingChildId) return;
-                                                                    handleOpenChildPanel(child.id, 'tree');
-                                                                }}
-                                                            >
-                                                                {results[child.id]?.D?.trim() || '未入力'}
-                                                            </div>
                                                             {/* ボタン群 */}
                                                             <div className="flex flex-row items-center justify-center gap-4">
                                                             {isCopySelectionMode ? (
@@ -3630,16 +3557,15 @@ export default function App() {
                                         )}
                                         <span 
                                             className="text-xs font-black text-slate-600 cursor-pointer select-none longpress-safe flex-1 py-1"
-                                            onMouseDown={(e) => startLongPress(e, child.id, 'waitlist')}
-                                            onMouseUp={(e) => cancelLongPress(e, child.id)}
-                                            onMouseLeave={(e) => cancelLongPress(e, child.id)}
-                                            onTouchStart={(e) => handleTouchStart(e, child.id, 'waitlist')}
-                                            onTouchMove={(e) => handleTouchMove(e, child.id)}
-                                            onTouchEnd={(e) => cancelLongPress(e, child.id)}
+                                            onPointerDown={(e) => handleChildPointerDown(e, child.id, 'waitlist')}
+                                            onPointerUp={(e) => cancelLongPress(e, child.id)}
+                                            onPointerLeave={(e) => cancelLongPress(e, child.id)}
+                                            onPointerMove={(e) => handleChildPointerMove(e, child.id)}
+                                            onPointerCancel={(e) => cancelLongPress(e, child.id)}
                                             onContextMenu={(e) => e.preventDefault()}
                                         >
                                             {name}
-                                            <span className="text-[10px] text-apple-400 font-bold ml-2">キャンセル待ち (長押し・スワイプで変更)</span>
+                                            <span className="text-[10px] text-apple-400 font-bold ml-2">キャンセル待ち (長押しで履歴・スワイプで変更)</span>
                                         </span>
                                         <button 
                                             onClick={() => removeChild(child.id)} 
@@ -3705,16 +3631,15 @@ export default function App() {
                                         )}
                                         <span 
                                             className="text-xs font-black text-slate-600 cursor-pointer select-none longpress-safe flex-1 py-1"
-                                            onMouseDown={(e) => startLongPress(e, child.id, 'absent')}
-                                            onMouseUp={(e) => cancelLongPress(e, child.id)}
-                                            onMouseLeave={(e) => cancelLongPress(e, child.id)}
-                                            onTouchStart={(e) => handleTouchStart(e, child.id, 'absent')}
-                                            onTouchMove={(e) => handleTouchMove(e, child.id)}
-                                            onTouchEnd={(e) => cancelLongPress(e, child.id)}
+                                            onPointerDown={(e) => handleChildPointerDown(e, child.id, 'absent')}
+                                            onPointerUp={(e) => cancelLongPress(e, child.id)}
+                                            onPointerLeave={(e) => cancelLongPress(e, child.id)}
+                                            onPointerMove={(e) => handleChildPointerMove(e, child.id)}
+                                            onPointerCancel={(e) => cancelLongPress(e, child.id)}
                                             onContextMenu={(e) => e.preventDefault()}
                                         >
                                             {name}
-                                            <span className="text-[10px] text-wood-400 font-bold ml-2">欠席 (長押し・スワイプで変更)</span>
+                                            <span className="text-[10px] text-wood-400 font-bold ml-2">欠席 (長押しで履歴・スワイプで変更)</span>
                                         </span>
                                         <button 
                                             onClick={() => removeChild(child.id)} 
@@ -3752,9 +3677,10 @@ export default function App() {
                                 officeId={selectedOffice?.id}
                                 staffList={filteredStaffList}
                                 onSaveTree={(id, res, sourceContext) => {
-                                    if (sourceContext?.date !== selectedDate || (sourceContext.officeId || '') !== (selectedOffice?.id || '')) return;
-                                    return saveResults({ ...results, [id]: { ...res, staffName: getCurrentStaffName() } }, summaryC, id)
-                                        .catch(error => showToast(error.message));
+                                    if (sourceContext?.date !== selectedDate || (sourceContext.officeId || '') !== (selectedOffice?.id || '')) throw Object.assign(new Error('日付・事業所が切り替わったため保存を中止しました。'), { code: 'report-context-changed' });
+                                    return saveResults({ ...results, [id]: res }, summaryC, id,
+                                        { baseD: sourceContext.baseD, baseSharedD: sourceContext.baseSharedD,
+                                            alternatives: sourceContext.alternatives, patch: { ...res, staffName: getCurrentStaffName() } });
                                 }}
                                 onClose={handlePanelClose}
                                 activeTab={memoActiveTab}
@@ -3778,7 +3704,8 @@ export default function App() {
                                 child={children.find(c => c.id === (selectedDocChildId || lastPanelData?.doc))}
                                 result={results[selectedDocChildId || lastPanelData?.doc]}
                                 selectedDate={selectedDate}
-                                onSaveResult={(id, res) => saveResults({ ...results, [id]: { ...res, staffName: getCurrentStaffName() } }, summaryC, id)}
+                                officeId={selectedOffice?.id}
+                                onSaveResult={(id, res, context = {}) => saveResults({ ...results, [id]: { ...res, staffName: getCurrentStaffName() } }, summaryC, id, context)}
                                 onClose={handlePanelClose}
                             />
                         )}
@@ -3789,6 +3716,28 @@ export default function App() {
             </div>
 
             {/* Modals */}
+            {showMonthlyAudit && user && selectedOffice && <MonthlyAuditModal
+                key={`${user.uid}:${selectedOffice.id}`}
+                office={selectedOffice} userId={user.uid} projectId={firestore.app.options.projectId}
+                selectedDate={selectedDate} onClose={() => setShowMonthlyAudit(false)}
+                onCorrect={request => {
+                    if (request.userId !== user.uid || request.officeId !== selectedOffice.id) throw new Error('事業所またはログイン状態が変わりました。');
+                    return cs({ ...request, action: 'correctAuditCommunication', requireCloud: true });
+                }}
+            />}
+            {treeHistoryChild && user && (
+                <TreeHistoryModal
+                    key={`${reportKey}:${treeHistoryChild.child.id}`}
+                    child={treeHistoryChild.child}
+                    officeId={selectedOffice?.id}
+                    untilDate={selectedDate}
+                    onClose={() => setTreeHistoryChild(null)}
+                    onChangeStatus={() => {
+                        setStatusMenuChild(treeHistoryChild);
+                        setTreeHistoryChild(null);
+                    }}
+                />
+            )}
             {statusMenuChild && (
                 <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 animate-in fade-in duration-300">
                     <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-md" onClick={() => setStatusMenuChild(null)} />
@@ -4174,6 +4123,15 @@ export default function App() {
                         >
                             <History className="w-4 h-4 text-slate-400" />
                             <span>変更履歴</span>
+                        </button>
+
+                        <button
+                            onClick={() => { setShowMonthlyAudit(true); setIsMobileMenuOpen(false); }}
+                            disabled={!user || !selectedOffice?.id}
+                            className="w-full px-4 py-2.5 hover:bg-tree-50 text-slate-600 hover:text-tree-700 rounded-xl font-bold text-xs transition-all flex items-center gap-3 disabled:opacity-40"
+                        >
+                            <ClipboardCheck className="w-4 h-4 text-tree-600" />
+                            <span>全児童の月別照合</span>
                         </button>
 
 

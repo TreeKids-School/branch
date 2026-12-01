@@ -1,8 +1,27 @@
 import { firestore, auth } from '../firebase';
 import { 
     doc, getDoc, setDoc, updateDoc, collection, getDocs, deleteDoc, 
-    addDoc, serverTimestamp, query, where, orderBy, Timestamp, arrayUnion
+    addDoc, serverTimestamp, query, where, orderBy, Timestamp, arrayUnion, runTransaction
 } from 'firebase/firestore';
+import { createCommunicationWriter, changedResultFields, metadataOnlyReport, keepConflictAlternatives } from '../utils/communicationSafety';
+import { draftScopeKey } from '../utils/reportScope';
+import { createAuditCorrectionWriter } from '../utils/auditCorrection';
+
+const correctAuditCommunication = createAuditCorrectionWriter({
+    transact: callback => runTransaction(firestore, callback),
+    reportRef: reportId => doc(firestore, 'reports', reportId),
+    sharedRef: (childId, date) => doc(firestore, 'children', childId, 'app_categories', '書類管理', 'tree_communications', date),
+    historyRef: (reportId, eventId) => doc(firestore, 'reports', reportId, 'communicationVersions', eventId),
+    id: () => crypto.randomUUID(), now: () => new Date().toISOString()
+});
+
+const writeResultPatch = createCommunicationWriter({
+    transact: callback => runTransaction(firestore, callback),
+    reportRef: reportId => doc(firestore, 'reports', reportId),
+    sharedRef: (childId, date) => doc(firestore, 'children', childId, 'app_categories', '書類管理', 'tree_communications', date),
+    historyRef: (reportId, eventId) => doc(firestore, 'reports', reportId, 'communicationVersions', eventId),
+    id: () => crypto.randomUUID(), now: () => new Date().toISOString()
+});
 
 const isLocal = () => false; // Force Firestore for testing/deployment
 
@@ -166,41 +185,36 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
             case 'saveReport': {
                 const reportId = payload.officeId ? `${payload.officeId}_${date}` : date;
                 const docRef = doc(firestore, 'reports', reportId);
-                
-                // 既存ドキュメントを取得して、他スタッフが入力中のツリー通信 (results) や messages を保護マージ
-                const snap = await getDoc(docRef);
-                let finalData = { ...data };
-                if (snap.exists()) {
-                    const existingData = snap.data();
-                    if (existingData.results) {
-                        const mergedResults = { ...existingData.results };
-                        if (data.results) {
-                            Object.keys(data.results).forEach(cid => {
-                                const incomingRes = data.results[cid] || {};
-                                const existingRes = mergedResults[cid] || {};
-                                // incoming のツリー通信(D)が空で既存にテキストがある場合は既存を保護
-                                const safeD = (incomingRes.D !== undefined && incomingRes.D !== '') ? incomingRes.D : (existingRes.D || '');
-                                const safeFuture = incomingRes.futurePlan !== undefined ? incomingRes.futurePlan : (existingRes.futurePlan || '');
-                                const safeCompleted = incomingRes.isCompleted !== undefined ? incomingRes.isCompleted : !!existingRes.isCompleted;
-
-                                mergedResults[cid] = {
-                                    ...existingRes,
-                                    ...incomingRes,
-                                    D: safeD,
-                                    futurePlan: safeFuture,
-                                    isCompleted: safeCompleted
-                                };
-                            });
-                        }
-                        finalData.results = mergedResults;
-                    }
-                    if (existingData.messages) {
-                        finalData.messages = { ...existingData.messages, ...(data.messages || {}) };
+                // Bulk metadata saves never carry communication bodies. Imports
+                // must supply the state they actually read and use guarded writes.
+                if ((data.results || data.messages) && !Object.prototype.hasOwnProperty.call(payload, 'baseReport')) {
+                    throw Object.assign(new Error('通信を含む一括保存には保存元の確認が必要です。'), { code: 'communication-base-required' });
+                }
+                if (data.results) {
+                    for (const [cid, next] of Object.entries(data.results)) {
+                        const previous = payload.baseReport?.results?.[cid] || {};
+                        const patch = changedResultFields(previous, next);
+                        if (Object.keys(patch).length) await writeResultPatch({ reportId, childId: cid, date,
+                            officeId: payload.officeId, patch, baseD: previous.D || '', authorId: auth.currentUser?.uid });
                     }
                 }
-
-                const fieldsToOverwrite = ['children', 'messages', 'results', 'summaryC', 'dailyTable', 'globalLog', 'changeLogs', 'updatedAt'];
-                await setDoc(docRef, finalData, { mergeFields: fieldsToOverwrite });
+                if (data.messages) {
+                    // Intentional imports only. Normal saves omit this entire map.
+                    await runTransaction(firestore, async transaction => {
+                        const snapshot = await transaction.get(docRef);
+                        const current = snapshot.exists() ? snapshot.data().messages || {} : {};
+                        for (const [cid, next] of Object.entries(data.messages)) {
+                            const base = payload.baseReport?.messages?.[cid] || [];
+                            if (JSON.stringify(next) === JSON.stringify(base)) continue;
+                            if (JSON.stringify(current[cid] || []) !== JSON.stringify(base)) {
+                                throw Object.assign(new Error('チャットメモが更新されています。取り込みを中止しました。元ファイルと保存済みメモを確認してください。'), { code: 'chat-conflict' });
+                            }
+                            transaction.set(docRef, { messages: { [cid]: next } }, { merge: true });
+                        }
+                    });
+                }
+                const finalData = metadataOnlyReport(data);
+                if (Object.keys(finalData).length) await setDoc(docRef, finalData, { mergeFields: Object.keys(finalData) });
                 
                 // Update index
                 const indexDocId = payload.officeId ? `reports_index_${payload.officeId}` : 'reports_index';
@@ -233,6 +247,8 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
             case 'saveIndividualTreeComm': {
                 const { childId, date, data } = payload;
                 if (!childId || !date) throw new Error('childId and date are required for individual save');
+                if ('tree_comm_text' in data || 'future_plan' in data) throw Object.assign(
+                    new Error('通信本文と今後の予定は、確認付きの専用保存から更新してください。'), { code: 'communication-base-required' });
                 // Path: children/{childId}/app_categories/書類管理/tree_communications/{date}
                 const docRef = doc(firestore, 'children', childId, 'app_categories', '書類管理', 'tree_communications', date);
                 await setDoc(docRef, {
@@ -242,6 +258,16 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
                 setConnectionStatus?.('online'); setLastError?.(null);
                 return { status: 'OK' };
             }
+            case 'saveChildResultPatch': {
+                const reportId = payload.officeId ? `${payload.officeId}_${date}` : date;
+                const outcome = await writeResultPatch({ ...payload, reportId, authorId: auth.currentUser?.uid });
+                setConnectionStatus?.('online'); setLastError?.(null);
+                return outcome;
+            }
+            case 'correctAuditCommunication': {
+                if (payload.projectId !== firestore.app.options.projectId) throw new Error('保存先プロジェクトが一致しません。');
+                return correctAuditCommunication({ ...payload, authorId: auth.currentUser?.uid });
+            }
             case 'updateDailyReportChildData': {
                 const reportId = payload.officeId ? `${payload.officeId}_${date}` : date;
                 const docRef = doc(firestore, 'reports', reportId);
@@ -250,9 +276,7 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
                 const updateData = {
                     updatedAt: new Date().toISOString()
                 };
-                if (result !== undefined) {
-                    updateData[`results.${childId}`] = result;
-                }
+                if (result !== undefined) throw Object.assign(new Error('通信の編集は専用の保存処理を使用してください。'), { code: 'communication-base-required' });
                 if (tableRow !== undefined) {
                     updateData[`dailyTable.${childId}`] = tableRow;
                 }
@@ -425,12 +449,18 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
 
         }
     } catch (e) {
+        if (e.code === 'communication-conflict') {
+            try {
+                keepConflictAlternatives(localStorage, draftScopeKey(date, payload.officeId, e.details.childId),
+                    [e.details.localD, e.details.reportD, e.details.sharedD]);
+            } catch (backupError) { console.warn('Failed to retain communication alternatives locally:', backupError); }
+        }
         const projectId = firestore.app.options.projectId;
         console.error(`[Firestore Error] Failed during action: ${action} on project: ${projectId}`, e);
         setConnectionStatus?.('offline');
         setLastError?.(e.message || 'Network Error');
         // Confirmed chat sends must not masquerade as success via a local fallback.
-        if (payload.requireCloud) throw e;
+        if (payload.requireCloud || String(e.code || '').startsWith('communication-') || e.code === 'chat-conflict' || action === 'saveChildResultPatch' || action === 'correctAuditCommunication' || action === 'saveReport') throw e;
         return performLocalAction(payload);
     }
 };
