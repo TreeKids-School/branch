@@ -1,0 +1,94 @@
+書類を新しく開いた画面専用の編集基準API（2026-12-03）
+
+対象版
+shared-records/clinicalRuntime.mjs
+SHA256: 34f1896db3738ad6d0e44dd0d40e8bd03cc26c131bad3967c600da925cda623f
+
+追加API
+const documentBase = runtime.acceptCleanDocument(snapshot, expectedScope)
+同期関数。対象は既存のdaily_reports/{rowId}に限定。
+expectedScope = {officeId, childId, date:'YYYY-MM-DD'}
+snapshotは同じruntimeのgetDoc(ref)、getDocs(query).docsの各要素、またはruntime.decorateを通した購読結果そのもの。
+snapshot.data()のplain object、spread/JSON複製、別runtime由来のsnapshotは受け付けない。
+
+返却値と保存方法
+返却値はその編集画面専用の不透明なハンドル。path、scope、revisionは確認用に参照できる。
+revisionは書類行の_clinicalRevisionであり、共有本文のrevisionとは別。
+画面内に同じオブジェクトとして保持し、保存する各operationのdocumentBaseに渡す。
+await runtime.commit([
+  {method:'update', ref, data:changedFields, documentBase}
+], documentAccess.verify, expectedRevisions)
+更新項目は実際に編集したものだけ。nested objectのsetでも、同じdaily_reports参照のoperationにハンドルを付ける。
+保存対象が複数行なら、それぞれの行を読み込み、それぞれのハンドルを対応するoperationへ付ける。
+ハンドルはJSON化・コピー・端末保存・他runtimeへの受け渡しをしない。再ロード後は必ず再読込して作り直す。
+
+呼出時点
+書類を新規に開く、閉じて再度開く、または取込プレビューを明示的に初期化する時点で取得する。
+入力中の再読込/購読通知ごとに再取得しない。既存下書きは、その下書きの編集開始時のハンドルを保持する。
+このAPIはruntime全体のbasesや共有recordBasesを変更しない。
+同じruntimeで複数の画面を使う場合も、全編集画面が自分のハンドルをcommitへ渡すこと。
+ハンドルを渡さない既存コードは、従来の暗黙の比較基準を使う。APIを呼ぶだけでその基準は進まない。
+連続自動保存では、下記advanceDocumentBaseを使って自分の確定版だけへ基準を進める。
+保存後にgetDocした最新版のハンドルへ、保存中の追加入力を無条件に載せ替えない。
+
+連続自動保存の追加API
+const nextBase = runtime.advanceDocumentBase(sentBase, commitResult, expectedScope?)
+sentBaseはその保存operationに渡したdocumentBaseオブジェクト。
+commitResultは同じruntime.commit、またはruntime.saveSharedが返した結果オブジェクトそのもの。JSON化・配列コピーは不可。
+その保存で確定したmetadataと_clinicalRevisionから次基準を発行する。getDocや追加の書込は行わない。
+確定metadataは保存前の行と実際の変更項目から組み立てる。updatedAt/createdAtは既存の比較処理と同様、比較対象外。
+通常は第3引数省略。同じ児童・事業所の行の日付を変更した場合は、新しいscopeを第3引数に明示する。
+明示しない日付変更、異なる児童・事業所への付け替え、別画面の基準、別結果での更新は拒否。
+元のハンドルは不変。別の画面の基準も変更しない。
+変更なしのcommitは同じ版の基準を返す。更新に成功したふりで版を増やすことはしない。
+1行の保存は直列化する。保存中の追加入力は画面内に残し、返却結果で入力全体を置き換えない。
+基準更新の例:
+  const sentBase = documentBase;
+  const result = await runtime.commit([{method:'update',ref,data:sentChanges,documentBase:sentBase}],verify,expectedRevisions);
+  if (sameEditorSession && documentBase === sentBase) {
+    documentBase = runtime.advanceDocumentBase(sentBase,result); // 日付変更時は第3引数newScope
+    // 保存中の追加入力を残し、送信済み変更だけを保存済みと扱って、次の差分を送る。
+  }
+共有本文の版番号はresult内でそのscopeについて実際に確定した版を使い、runtime.recordの最新版を無条件に採用しない。
+保存成功の返事が来ない場合は同じ基準と同じ変更を再送し、受付記録で成功を確認してから進める。
+commitに失敗/競合した場合は基準を進めず、下書きを保持する。
+
+saveSharedの関連状態にも同じハンドルを使える
+  const result = await runtime.saveShared(scope,{futurePlan:chosenPlan},sharedRevision,verify,[
+    {method:'update',ref,data:{futurePlanResolution:resolution},documentBase:sentBase}
+  ]);
+  const nextBase = runtime.advanceDocumentBase(sentBase,result);
+関連操作には実際に変更した書類側metadataだけを指定する。本文/予定を関連操作にも重複指定しない。
+共有の予定と関連状態が同時確定した結果から、同じ画面の次の行基準を発行する。
+
+新規行を作った直後の追加API
+const firstBase = runtime.acceptCreatedDocument(commitResult, ref, expectedScope)
+既存行のsnapshot/ハンドルは不要。そのruntimeのcommitで新規作成が確定したdaily_reports行だけに使える。
+refは新規行のDocumentReference、expectedScopeは作成した児童・事業所・日付。
+同じresultオブジェクトの内部の保存証明を使う。既存行の更新結果や複製した結果からの発行は拒否。
+取得したfirstBaseを次のcommit operationのdocumentBaseに使う。新規作成中の追加入力もそのまま保持する。
+作成後の他者更新や遅い読込結果は基準に含めない。作成が第1版なら、その後に第2版を受信していても基準は第1版。
+存在しない行を一度getDocしてから作成する場合も、setで新規作成できるようにした。
+
+共有本文との関係
+共有本文・予定を更新する場合は既存のexpectedRevisionsを併用する。
+ハンドル取得では共有本文の編集版を進めない。編集開始時に表示した正本の版をexpectedRevisionsへ固定する。
+日付移動に本文を便乗コピーしない既存制約も維持する。
+
+検証とエラー
+同一runtimeが発行したsnapshot/ハンドルか、現在のUIDとログインUserオブジェクトが読込時と同じか確認。
+既存の書類行であること、scope全項目の一致、同じ保存先path、同じFirestoreインスタンスを確認。
+runtime.setOfficeで選択中の事業所がある場合、その事業所との一致も確認。
+fromCache=true、hasPendingWrites=true、版番号が不正なsnapshotは拒否。
+clinical-base: 出所不明/複製/未確定/存在しない書類/不正な版番号。
+clinical-scope: 児童・日付・事業所・保存先path・データベース不一致。
+clinical-auth: 読込後のログイン状態の変更。
+保存時に行が変わっていればclinical-row-conflict、共有版が変わっていればclinical-conflictで全書込停止。
+このAPIは書込権限を付与しない。FirestoreルールとdocumentAccess.verify等の検証を引き続き使う。
+
+確認結果
+新しい画面は行の第2版を基準に保存可能。古い画面の第1版ハンドルは維持され、更新後の保存を停止する。
+読み直しただけ/APIを呼んだだけでは暗黙のmetadata基準と共有本文基準が進まないことも確認。
+初期4件に加え、連続保存/遅いACK/再送/無変更/新規作成/日付移動/saveSharedの関連操作など11件追加、合計184件成功。
+通常ビルド/オフライン検証ビルド成功。
+実データ読書き・移行・デプロイ・push・書類側作業ツリーへの変更は実施していない。

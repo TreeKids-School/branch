@@ -1,27 +1,43 @@
+import {clinicalRuntime} from '../lib/clinicalFirestore';
 import { firestore, auth } from '../firebase';
 import { 
     doc, getDoc, setDoc, updateDoc, collection, getDocs, deleteDoc, 
     addDoc, serverTimestamp, query, where, orderBy, Timestamp, arrayUnion, runTransaction
-} from 'firebase/firestore';
+} from '../lib/clinicalFirestore';
 import { createCommunicationWriter, changedResultFields, metadataOnlyReport, keepConflictAlternatives } from '../utils/communicationSafety';
 import { draftScopeKey } from '../utils/reportScope';
 import { createAuditCorrectionWriter } from '../utils/auditCorrection';
 
-const correctAuditCommunication = createAuditCorrectionWriter({
-    transact: callback => runTransaction(firestore, callback),
-    reportRef: reportId => doc(firestore, 'reports', reportId),
-    sharedRef: (childId, date) => doc(firestore, 'children', childId, 'app_categories', '書類管理', 'tree_communications', date),
-    historyRef: (reportId, eventId) => doc(firestore, 'reports', reportId, 'communicationVersions', eventId),
-    id: () => crypto.randomUUID(), now: () => new Date().toISOString()
-});
-
-const writeResultPatch = createCommunicationWriter({
-    transact: callback => runTransaction(firestore, callback),
-    reportRef: reportId => doc(firestore, 'reports', reportId),
-    sharedRef: (childId, date) => doc(firestore, 'children', childId, 'app_categories', '書類管理', 'tree_communications', date),
-    historyRef: (reportId, eventId) => doc(firestore, 'reports', reportId, 'communicationVersions', eventId),
-    id: () => crypto.randomUUID(), now: () => new Date().toISOString()
-});
+const writeResultPatch = async ({reportId,childId,date,officeId,patch,expectedRevision}) => {
+    const scope={officeId,childId,date},shared={},own={};
+    for(const [key,value]of Object.entries(patch||{})){
+        if(key==='D')shared.body=value;
+        else if(key==='futurePlan'||key==='future_plan')shared.futurePlan=value;
+        else own[key]=value;
+    }
+    const operations=Object.keys(own).length?[{method:'set',ref:doc(firestore,'reports',reportId),data:{results:{[childId]:own}},options:{merge:true}}]:[];
+    // Body and diary status are one operation: either both commit or neither does.
+    let committed;
+    if(Object.keys(shared).length)committed=(await clinicalRuntime.saveShared(scope,shared,expectedRevision??clinicalRuntime.baseRevision(scope),undefined,operations))?.find(value=>value.scope.officeId===officeId&&value.scope.childId===childId&&value.scope.date===date);
+    else if(operations.length)await clinicalRuntime.commit(operations);
+    // The acknowledgement describes this save, not a newer subscription value.
+    const canonical=committed;
+    return {status:'OK',result:{...patch,...(canonical?{D:canonical.fields.body||'',futurePlan:canonical.fields.futurePlan||'',__revision:canonical.revision}:{})}};
+};
+const correctAuditCommunication = async payload => {
+    const patch=payload.patch||{D:payload.baseCopies?.[payload.variant]?.text};
+    if(typeof patch.D!=='string')throw new Error('確認した訂正本文を指定してください。');
+    const scope={officeId:payload.officeId,childId:payload.childId,date:payload.date};
+    await clinicalRuntime.saveShared(scope,{body:patch.D},clinicalRuntime.baseRevision(scope),async tx=>{
+        if(auth.currentUser?.uid!==payload.userId)throw new Error('アカウントが変わりました。');
+        for(const variant of ['legacy','office']){
+            const id=variant==='legacy'?payload.date:payload.officeId+'_'+payload.date;
+            const snapshot=await tx.get(doc(firestore,'children',payload.childId,'app_categories','書類管理','tree_communications',id));
+            if(snapshot.exists()!==payload.baseCopies?.[variant]?.exists||(snapshot.data()?.tree_comm_text||'')!==(payload.baseCopies?.[variant]?.text||''))throw new Error('比較元が更新されています。再度確認してください。');
+        }
+    });
+    return {status:'OK',text:patch.D,...scope};
+};
 
 const isLocal = () => false; // Force Firestore for testing/deployment
 
@@ -190,31 +206,27 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
                 if ((data.results || data.messages) && !Object.prototype.hasOwnProperty.call(payload, 'baseReport')) {
                     throw Object.assign(new Error('通信を含む一括保存には保存元の確認が必要です。'), { code: 'communication-base-required' });
                 }
+                const combined = metadataOnlyReport(data), expectedRevisions = new Map();
                 if (data.results) {
                     for (const [cid, next] of Object.entries(data.results)) {
                         const previous = payload.baseReport?.results?.[cid] || {};
                         const patch = changedResultFields(previous, next);
-                        if (Object.keys(patch).length) await writeResultPatch({ reportId, childId: cid, date,
-                            officeId: payload.officeId, patch, baseD: previous.D || '', authorId: auth.currentUser?.uid });
+                        delete patch.__revision;
+                        if (Object.keys(patch).length) {
+                            (combined.results ||= {})[cid] = patch;
+                            const scope={officeId:payload.officeId,childId:cid,date};
+                            expectedRevisions.set(payload.officeId+'~'+cid+'~'+date,previous.__revision??clinicalRuntime.baseRevision(scope));
+                        }
                     }
                 }
                 if (data.messages) {
-                    // Intentional imports only. Normal saves omit this entire map.
-                    await runTransaction(firestore, async transaction => {
-                        const snapshot = await transaction.get(docRef);
-                        const current = snapshot.exists() ? snapshot.data().messages || {} : {};
-                        for (const [cid, next] of Object.entries(data.messages)) {
-                            const base = payload.baseReport?.messages?.[cid] || [];
-                            if (JSON.stringify(next) === JSON.stringify(base)) continue;
-                            if (JSON.stringify(current[cid] || []) !== JSON.stringify(base)) {
-                                throw Object.assign(new Error('チャットメモが更新されています。取り込みを中止しました。元ファイルと保存済みメモを確認してください。'), { code: 'chat-conflict' });
-                            }
-                            transaction.set(docRef, { messages: { [cid]: next } }, { merge: true });
-                        }
-                    });
+                    for (const [cid,next] of Object.entries(data.messages)) {
+                        const base=payload.baseReport?.messages?.[cid]||[];
+                        if(JSON.stringify(next)!==JSON.stringify(base))(combined.messages ||= {})[cid]=next;
+                    }
                 }
-                const finalData = metadataOnlyReport(data);
-                if (Object.keys(finalData).length) await setDoc(docRef, finalData, { mergeFields: Object.keys(finalData) });
+                // One day's import is atomic, including chat, body and metadata.
+                if(Object.keys(combined).length)await clinicalRuntime.commit([{method:'set',ref:docRef,data:combined,options:{merge:true}}],undefined,expectedRevisions);
                 
                 // Update index
                 const indexDocId = payload.officeId ? `reports_index_${payload.officeId}` : 'reports_index';
@@ -278,7 +290,8 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
                 };
                 if (result !== undefined) throw Object.assign(new Error('通信の編集は専用の保存処理を使用してください。'), { code: 'communication-base-required' });
                 if (tableRow !== undefined) {
-                    updateData[`dailyTable.${childId}`] = tableRow;
+                    if (!payload.tablePatch) throw Object.assign(new Error('変更した時間・担当の項目を指定してください。'),{code:'clinical-patch'});
+                    for(const [key,value]of Object.entries(payload.tablePatch))updateData[`dailyTable.${childId}.${key}`]=value;
                 }
                 if (messagesList !== undefined) {
                     updateData[`messages.${childId}`] = messagesList;
@@ -322,26 +335,11 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
                 });
             }
             case 'saveDailyReport': {
-                const { childId, date, externalInfo, staffName, id } = payload.data;
-                const dailyRef = collection(firestore, 'daily_reports');
-                
-                const dateObj = new Date(date);
-                const timestamp = Timestamp.fromDate(dateObj);
-                
-                const docData = {
-                    childId,
-                    date: timestamp,
-                    externalInfo,
-                    staffName,
-                    updatedAt: serverTimestamp()
-                };
-
-                if (id) {
-                    await setDoc(doc(firestore, 'daily_reports', id), docData, { merge: true });
-                } else {
-                    await addDoc(dailyRef, docData);
-                }
-                return { status: 'OK' };
+                const {childId,date,externalInfo}=payload.data,officeId=payload.officeId||payload.data.officeId;
+                if(!officeId)throw Object.assign(new Error('対象事業所を指定してください。'),{code:'clinical-scope'});
+                const scope={officeId,childId,date};
+                await clinicalRuntime.saveShared(scope,{body:externalInfo},clinicalRuntime.baseRevision(scope));
+                return {status:'OK'};
             }
             case 'deleteDailyReport': {
                 const { id } = payload;
@@ -460,7 +458,7 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
         setConnectionStatus?.('offline');
         setLastError?.(e.message || 'Network Error');
         // Confirmed chat sends must not masquerade as success via a local fallback.
-        if (payload.requireCloud || String(e.code || '').startsWith('communication-') || e.code === 'chat-conflict' || action === 'saveChildResultPatch' || action === 'correctAuditCommunication' || action === 'saveReport') throw e;
+        if (!action.startsWith('get')||action==='getReport'||action==='getDailyReports'||String(e.code||'').startsWith('clinical-')||payload.requireCloud || String(e.code || '').startsWith('communication-') || e.code === 'chat-conflict' || action === 'saveChildResultPatch' || action === 'correctAuditCommunication' || action === 'saveReport') throw e;
         return performLocalAction(payload);
     }
 };

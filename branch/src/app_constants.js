@@ -1,6 +1,6 @@
 ﻿// ── App Constants ─────────────────────────────────────────────────────────────
 
-export const APP_VERSION = '26.12.01.1';
+export const APP_VERSION = '26.12.02.1';
 
 export const DAILY_LIMIT = 20;
 
@@ -134,6 +134,16 @@ export const UPDATE_TOUR_STEPS = [
 ];
 
 export const UPDATE_HISTORY = [
+    {
+        version: '26.12.02.1',
+        date: '2026-12-02',
+        title: '入力画面の閉じる操作と競合通知の改善',
+        items: [
+            { id: 'fix-panel-close-wait', title: '変更がない画面を閉じる際の不要な保存を削減', badge: 'fix', location: 'チャットメモ・ツリー通信', action: '入力画面を閉じるとき', description: '変更がない場合はクラウド保存を待たずに閉じます。未保存の変更がある場合は保存を待ち、処理中であることを表示します。' },
+            { id: 'fix-repeated-conflict-notice', title: '入力のたびに競合通知が繰り返される問題を修正', badge: 'fix', location: 'ツリー通信', action: '自動保存後に続けて入力するとき', description: '自分の保存後に残る古い表示値を競合と誤認しないようにしました。保存済み本文が実際に変わったときだけ確認し、入力中の本文の保護は継続します。' },
+            { id: 'restore-longpress-status-menu', title: '長押しで欠席・担当スタッフを選択', badge: 'fix', location: '児童名の長押し', action: '児童の状態や担当を変更するとき', description: '長押しで状態変更と担当スタッフのメニューを直接開きます。ツリー通信の履歴は同じメニューから開けます。' }
+        ]
+    },
     {
         version: '26.12.01.1',
         date: '2026-12-01',

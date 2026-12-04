@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { parse } from '@babel/parser';
 import { createCommunicationWriter, changedResultFields, metadataOnlyReport, sharedTablePatch, keepConflictAlternatives } from './communicationSafety.js';
+import { toCSV, parseCSV } from './csv.js';
 
 function merge(previous, patch) {
     const next = structuredClone(previous || {});
@@ -158,8 +159,67 @@ function callback(source, globals, name, marker) {
     const position = marker ? source.indexOf(marker) : 0;
     const node = name ? nodes.find(node => node.type === 'VariableDeclarator' && node.id.name === name).init :
         nodes.filter(node => /Function/.test(node.type) && node.start <= position && node.end > position).sort((a,b) => a.end-a.start-(b.end-b.start))[0];
-    return runInNewContext(`(${source.slice(node.start, node.end)})`, globals);
+    return runInNewContext(`(${source.slice(node.start, node.end)})`, {
+        observedBodyRef: { current: globals.initialTextRef?.current || '' }, treeSavePromiseRef: { current: null }, conflictActiveRef: { current: false },
+        ...globals
+    });
 }
+
+test('restoring a time sends only that field; restoring a body carries its editing revision', async () => {
+    for (const type of ['tableRow', 'result']) {
+        const writes = [], globals = {
+            requireCurrentReport() {}, confirm: () => true, setIsSyncing() {}, selectedDate: '2026-12-01', selectedOffice: { id: 'office' },
+            children: [{ id: 'child', name: '架空児童' }], getCurrentStaffName: () => '職員',
+            results: { child: { D: '本文', __revision: 4 } }, dailyTable: { child: { transportTime: '15:00', endTime: '17:00' } },
+            dailyMessages: {}, setDailyTable() {}, setDailyMessages() {}, setChangeLogs() {}, crypto: { randomUUID: () => 'restore-log' },
+            sharedTablePatch, cs: async payload => { writes.push(payload); }, showToast() {}, console
+        };
+        await callback(appSource, globals, 'handleRestoreLog')({ type, childId: 'child', field: type === 'result' ? 'D' : 'transportTime', restoreValue: type === 'result' ? '過去の本文' : '14:00', description: '変更' });
+        if (type === 'tableRow') assert.equal(JSON.stringify(writes[0].tablePatch), JSON.stringify({ transportTime: '14:00' }));
+        else { assert.equal(writes[0].expectedRevision, 4); assert.equal(writes[0].patch.D, '過去の本文'); }
+    }
+});
+
+test('a future-only save acknowledges its own text and revision without sending the body', async () => {
+    const writes = [], futureBase = { current: '前の予定' }, revision = { current: 3 };
+    const save = callback(panelSource, {
+        treeSaveInFlightRef: { current: false }, setTreeSaving() {}, setTreeSaveError() {}, latestTreeRef: { current: '本文' },
+        initialTextRef: { current: '本文' }, pendingBodyRef: { current: null }, initialFutureTextRef: futureBase, initialSharedRevisionRef: revision,
+        child: { id: 'child' }, onSaveTree: async (_id, patch) => { writes.push(patch); return { futurePlan: '新しい予定', __revision: 4 }; }
+    }, 'saveTreeDraft');
+    assert.equal(await save({ futurePlan: '新しい予定' }), true);
+    assert.equal('D' in writes[0], false); assert.equal(futureBase.current, '新しい予定'); assert.equal(revision.current, 4);
+});
+
+test('the actual daily backup exports canonical body and future plan without a save request', async () => {
+    let output;
+    const report={children:[{id:'child',name:'架空児童'}],results:{child:{D:'正本から取得した通信',futurePlan:'正本から取得した予定',__revision:4}},messages:{child:[{tag:'【今後の予定】',text:'古いメモの予定'}]},dailyTable:{child:{transportTime:'15:00'}}};
+    const exportCSV=callback(appSource,{
+        selectedOffice:{id:'office'},selectedDate:'2026-12-01',children:report.children,results:report.results,dailyMessages:report.messages,
+        dailyTable:report.dailyTable,summaryC:'',globalLog:{},showToast(){},toCSV,Blob,
+        URL:{createObjectURL:blob=>{output=blob;return 'blob:fictional';},revokeObjectURL(){}},
+        document:{createElement:()=>({click(){}}),body:{appendChild(){},removeChild(){}}},
+        setTimeout(){},cs:()=>assert.fail('daily export must not write or read another storage target')
+    },'exportBackupCSV');
+    await exportCSV('day');
+    const csv=await output.text();
+    assert.match(csv,/正本から取得した通信/); assert.match(csv,/正本から取得した予定/);
+    const rows=parseCSV(csv),headers=rows[0];
+    assert.equal(rows[1][headers.indexOf('今後の予定')],'正本から取得した予定');
+    assert.equal(JSON.parse(rows[1][headers.indexOf('復元用データ')]).r.__revision,4);
+    assert.equal(rows.length,2);
+});
+
+test('the actual print path renders the diary without a database dependency', () => {
+    let html='',printed=0;
+    const source=readFileSync(new URL('./print.js',import.meta.url),'utf8').replace(/^import .*;\r?$/gm,'').replace(/^export /gm,'');
+    const print=runInNewContext(source+'\nprintAllDocuments;',{
+        window:{open:()=>({document:{write:value=>{html=value;},close(){}},print:()=>{printed++;}})},
+        setTimeout:callback=>callback(),parseForceSheet:()=>({}),getRoleFromPost:()=>''
+    });
+    print([{id:'child',name:'架空児童'}],{child:{D:'正本本文'}},'','2026-12-01',{child:{transportTime:'15:00'}},{child:[{tag:'【学習】',text:'印刷確認の学習メモ'}]},{});
+    assert.match(html,/架空児童/); assert.match(html,/【学習】/); assert.match(html,/15:00/); assert.equal(printed,1);
+});
 
 test('actual global/program save never sends communication bodies or chat arrays', async () => {
     const writes = [];
@@ -197,15 +257,27 @@ test('actual transport and chat-only saves cannot write D or create fake body hi
     }
 });
 
-test('actual external future_plan listener sends only the changed plan, despite captured stale result.D', async () => {
+test('saved future-plan notifications update the idle editor without resaving a legacy mirror or captured body', () => {
     const calls = [];
-    const listener = callback(panelSource, {
-        child: { id: 'child' }, result: { D: 'stale' }, initialFutureTextRef: { current: '' },
-        setFuturePlanContent() {}, onSaveTree: async (childId, patch) => { calls.push(patch); }, setTreeSaveError() {}
-    }, null, '[External App Sync] Detected future_plan');
-    listener({ exists: () => true, data: () => ({ future_plan: 'new plan', tree_comm_text: 'new body' }) });
-    assert.equal(calls[0].futurePlan, 'new plan');
-    assert.equal('D' in calls[0], false);
+    let future;
+    const sync = callback(panelSource, {
+        child: { id: 'child' }, result: { D: 'base', futurePlan: 'new plan' }, draftScope: 'scope', prevDraftScope: 'scope', setPrevDraftScope() {},
+        initialTextRef: { current: 'base' }, observedBodyRef: { current: 'base' }, treeContent: 'base', pendingBodyRef: { current: null },
+        initialFutureTextRef: { current: '' }, futurePlanContent: '', setFuturePlanContent: value => { future = value; },
+        onSaveTree: (...args) => calls.push(args)
+    }, null, 'Never choose either text automatically');
+    sync(); assert.equal(future, 'new plan'); assert.equal(calls.length, 0);
+});
+
+test('a remote future-plan notification preserves local typing and its baseline for revision checking', () => {
+    const baseline = { current: 'original plan' };
+    const sync = callback(panelSource, {
+        child: { id: 'child' }, result: { D: 'base', futurePlan: 'remote plan' }, draftScope: 'scope', prevDraftScope: 'scope', setPrevDraftScope() {},
+        initialTextRef: { current: 'base' }, observedBodyRef: { current: 'base' }, treeContent: 'base', pendingBodyRef: { current: null },
+        initialFutureTextRef: baseline, futurePlanContent: 'unsaved typing',
+        setFuturePlanContent: () => assert.fail('Incoming notifications must not erase a draft')
+    }, null, 'Never choose either text automatically');
+    sync(); assert.equal(baseline.current, 'original plan');
 });
 
 test('actual editor synchronization preserves both copies even for the same staff name or an empty local draft', () => {
@@ -277,4 +349,84 @@ test('actual conflict selection waits for confirmation before dismissing the cho
     assert.equal(await saving, true);
     assert.equal(dismissed, true);
     assert.equal(chosen, 'shared');
+});
+
+test('typing after a successful save does not turn an unchanged old prop into a conflict', () => {
+    let conflicts = 0;
+    const sync = callback(panelSource, {
+        child: { id: 'child' }, result: { D: 'old prop' }, draftScope: 'scope', prevDraftScope: 'scope', setPrevDraftScope() {},
+        initialTextRef: { current: 'successfully saved' }, observedBodyRef: { current: 'old prop' }, treeContent: 'successfully saved plus typing',
+        pendingBodyRef: { current: 'successfully saved' }, initialFutureTextRef: { current: '' },
+        receiveTreeConflict: () => { conflicts++; }, setTreeContent: () => assert.fail('Typing must not be replaced')
+    }, null, 'Never choose either text automatically');
+    for (let key = 0; key < 5; key++) sync();
+    assert.equal(conflicts, 0);
+});
+
+test('a real new saved body notifies once, and continued typing does not repeat the same conflict', () => {
+    const result = { D: 'remote changed' };
+    const conflicts = [];
+    const sync = callback(panelSource, {
+        child: { id: 'child' }, result, draftScope: 'scope', prevDraftScope: 'scope', setPrevDraftScope() {},
+        initialTextRef: { current: 'base' }, observedBodyRef: { current: 'base' }, treeContent: 'local typing', hasConflict: false,
+        pendingBodyRef: { current: null }, initialFutureTextRef: { current: '' },
+        receiveTreeConflict: text => conflicts.push(text), setTreeContent: () => assert.fail('Typing must not be replaced')
+    }, null, 'Never choose either text automatically');
+    for (let key = 0; key < 5; key++) sync();
+    assert.deepEqual(conflicts, ['remote changed']);
+    result.D = 'another remote change';
+    sync();
+    assert.deepEqual(conflicts, ['remote changed', 'another remote change']);
+});
+
+test('an idle editor follows the updated saved body without declaring a draft conflict', () => {
+    const base = { current: 'base' };
+    let visible;
+    const sync = callback(panelSource, { child: { id: 'child' }, result: { D: 'new remote body' }, draftScope: 'scope', prevDraftScope: 'scope', setPrevDraftScope() {},
+        initialTextRef: base, observedBodyRef: { current: 'base' }, treeContent: 'base', treeSaveInFlightRef: { current: false }, pendingBodyRef: { current: null }, initialFutureTextRef: { current: '' },
+        setTreeContent: text => { visible = text; }, receiveTreeConflict: () => assert.fail('There is no local body edit to conflict with') }, null, 'Never choose either text automatically');
+    sync();
+    assert.equal(visible, 'new remote body');
+    assert.equal(base.current, 'new remote body');
+});
+
+function closeFixture(overrides = {}) {
+    const f = { closed: 0, saves: [] };
+    f.globals = { closePendingRef: { current: false }, setCloseRequested() {}, treeSavePromiseRef: { current: null },
+        child: { id: 'child' }, conflictActiveRef: { current: false }, hydratedDraftScope: 'scope', draftScope: 'scope',
+        futurePlanContent: 'plan', initialFutureTextRef: { current: 'plan' }, latestTreeRef: { current: 'body' }, initialTextRef: { current: 'body' },
+        saveTreeDraft: async patch => { f.saves.push(patch); return true; }, onClose: () => { f.closed++; }, ...overrides };
+    f.close = callback(panelSource, f.globals, 'handleClose');
+    return f;
+}
+
+test('closing an unchanged memo/tree panel needs no cloud request', async () => {
+    const f = closeFixture();
+    await f.close();
+    assert.equal(f.closed, 1);
+    assert.equal(f.saves.length, 0);
+});
+
+test('close waits for an in-flight save and then flushes new typing once, without resaving the unchanged plan', async () => {
+    let finish;
+    const f = closeFixture({ treeSavePromiseRef: { current: new Promise(resolve => { finish = resolve; }) }, latestTreeRef: { current: 'new typing' } });
+    const closing = f.close();
+    await f.close();
+    assert.equal(f.closed, 0);
+    assert.equal(f.saves.length, 0);
+    finish();
+    await closing;
+    assert.equal(f.closed, 1);
+    assert.equal(f.saves.length, 1);
+    assert.deepEqual(Object.keys(f.saves[0]), []);
+});
+
+test('a failed save keeps the panel open and close can be retried', async () => {
+    let attempts = 0;
+    const f = closeFixture({ latestTreeRef: { current: 'unsaved' }, saveTreeDraft: async () => ++attempts > 1 });
+    await f.close();
+    assert.equal(f.closed, 0);
+    assert.equal(f.globals.closePendingRef.current, false);
+    await f.close();
+    assert.equal(f.closed, 1);
 });

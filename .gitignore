@@ -8,3 +8,5 @@ firebase-debug.log
 
 # Local Netlify folder
 .netlify
+local-shared/dist/
+local-shared/.state/

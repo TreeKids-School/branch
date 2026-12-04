@@ -26,7 +26,7 @@ function callback(file, name, globals) {
 function historyFixture(getDocs) {
     const state = { records: [], more: false, error: null };
     const globals = {
-        PAGE_SIZE: 31, firestore: {}, child: { id: 'selected-child' }, untilDate: '2026-11-30',
+        PAGE_SIZE: 31, firestore: {}, officeId: 'office', child: { id: 'selected-child' }, untilDate: '2026-11-30',
         cursorRef: { current: null }, oldestDateRef: { current: null }, busyRef: { current: false }, mountedRef: { current: true },
         setLoading() {}, setEvidence() {}, setCandidateRecords() {}, setSearchDone() {}, searchCursorRef: { current: null }, setError: value => { state.error = value; },
         setRecords: update => { state.records = update(state.records); },
@@ -42,15 +42,16 @@ function historyFixture(getDocs) {
     };
     return { state, globals, load: callback('../components/TreeHistoryModal.jsx', 'loadPage', globals) };
 }
-const record = (id, text = '本文') => ({ id, data: () => ({ tree_comm_text: text }) });
+const prefix = 'office~selected-child~';
+const record = (date, text = '本文') => ({ id: prefix + date, data: () => ({ scope: { officeId: 'office', childId: 'selected-child', date }, fields: { body: text } }) });
 
 test('history reads only one child through the selected date using the default index and a bounded query', async () => {
     let request;
     const f = historyFixture(async q => { request = q; return { docs: [] }; });
     await f.load(true);
-    assert.equal(request.path.join('/'), 'children/selected-child/app_categories/書類管理/tree_communications');
-    assert.equal(request.constraints[0].where.join('|'), '__name__|>=|2026-11-01');
-    assert.equal(request.constraints[1].where.join('|'), '__name__|<=|2026-11-30');
+    assert.equal(request.path.join('/'), 'communicationRecords');
+    assert.equal(request.constraints[0].where.join('|'), '__name__|>=|' + prefix + '2026-11-01');
+    assert.equal(request.constraints[1].where.join('|'), '__name__|<=|' + prefix + '2026-11-30');
     assert.equal(request.constraints[2].orderBy.join('|'), '__name__|asc');
     assert.equal(request.constraints.at(-1).limit, 31);
 });
@@ -60,8 +61,8 @@ test('history displays the whole selected calendar month even when opened on the
     const f = historyFixture(async q => { request = q; return { docs: [] }; });
     f.globals.untilDate = '2026-10-26';
     await f.load(true);
-    assert.equal(request.constraints[0].where[2], '2026-10-01');
-    assert.equal(request.constraints[1].where[2], '2026-10-31');
+    assert.equal(request.constraints[0].where[2], prefix + '2026-10-01');
+    assert.equal(request.constraints[1].where[2], prefix + '2026-10-31');
     assert.equal(f.globals.cursorRef.current, '2026-09-30');
 });
 
@@ -70,8 +71,8 @@ test('monthly history respects leap years and does not overlap the preceding mon
     const f = historyFixture(async q => { request = q; return { docs: [] }; });
     f.globals.untilDate = '2024-02-12';
     await f.load(true);
-    assert.equal(request.constraints[0].where[2], '2024-02-01');
-    assert.equal(request.constraints[1].where[2], '2024-02-29');
+    assert.equal(request.constraints[0].where[2], prefix + '2024-02-01');
+    assert.equal(request.constraints[1].where[2], prefix + '2024-02-29');
     assert.equal(f.globals.cursorRef.current, '2024-01-31');
 });
 
@@ -86,8 +87,8 @@ test('pagination skips blank bodies and advances by calendar windows without ove
     f.globals.oldestDateRef.current = '2026-10-01';
     f.globals.fetchPage = async q => { request = q; return { docs: [record('2026-10-31')] }; };
     await f.load();
-    assert.equal(request.constraints[0].where[2], '2026-10-01');
-    assert.equal(request.constraints[1].where[2], '2026-10-31');
+    assert.equal(request.constraints[0].where[2], prefix + '2026-10-01');
+    assert.equal(request.constraints[1].where[2], prefix + '2026-10-31');
     assert.equal(f.state.records.length, 20);
     assert.equal(f.state.records.at(-1).date, '2026-10-31');
     assert.equal(f.state.more, false);
@@ -120,7 +121,7 @@ test('closing a history view ignores its delayed response and suppresses duplica
     assert.equal(f.state.records.length, 0);
 });
 
-test('long press opens history after 600ms; cancellation and secondary pointers do not', () => {
+test('long press opens the attendance/staff menu after 600ms; cancellation and secondary pointers do not', () => {
     let timer;
     let delay;
     let opened;
@@ -128,7 +129,7 @@ test('long press opens history after 600ms; cancellation and secondary pointers 
     const globals = {
         children: [child], longPressTimers: { current: {} }, isPressing: { current: {} },
         hasTriggeredLongPress: { current: {} }, setPressingChildId() {},
-        setTreeHistoryChild: value => { opened = value; },
+        setStatusMenuChild: value => { opened = value; },
         setTimeout: (fn, ms) => { timer = fn; delay = ms; return 1; }, clearTimeout() {}
     };
     const start = callback('../App.jsx', 'startLongPress', globals);

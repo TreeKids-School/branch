@@ -1,3 +1,4 @@
+import {clinicalRuntime} from '../lib/clinicalFirestore';
 import { 
     Send, X, MessageCircle, Clock, CheckCircle2, Tags, Edit2, 
     Trash2, Check, HelpCircle, FileText, ChevronDown, ChevronUp, User, Copy, MessageSquare,
@@ -8,9 +9,10 @@ import { getRoleFromPost } from '../app_constants';
 
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { firestore } from '../firebase';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, onSnapshot } from '../lib/clinicalFirestore';
 import { createChatSubmission, isChatSendShortcut, sameChatDraft } from '../utils/chatSubmission';
 import { localDateString, draftScopeKey, draftStorageKey, treeDraftConflicts } from '../utils/reportScope';
+import { restoreFuturePlanDraft } from '../utils/futurePlanDraft';
 import { keepConflictAlternatives } from '../utils/communicationSafety';
 import CommunicationConflict from './CommunicationConflict';
 
@@ -85,7 +87,11 @@ export default function MemoPanel({
     okWords = [],
     onAddOkWord,
     programs = [],
-    tagInsertTexts = {}
+    tagInsertTexts = {},
+    onDraftChange,
+    draftNamespace = '',
+    initialSharedDraft,
+    externalSyncEnabled = true
 }) {
     const treeTextareaRef = useRef(null);
     const highlightDivRef = useRef(null);
@@ -96,16 +102,18 @@ export default function MemoPanel({
     const [futurePlanContent, setFuturePlanContent] = useState('');
     const [copiedFuturePlanEditor, setCopiedFuturePlanEditor] = useState(false);
     const initialFutureTextRef = useRef('');
+    const initialSharedRevisionRef=useRef(result?.__revision||0);
     const draftDate = propSelectedDate || localDateString();
     const draftScope = draftScopeKey(draftDate, officeId, child?.id);
     const [hydratedDraftScope, setHydratedDraftScope] = useState(null);
     const onSaveTree = (childId, updates, context = {}) => Promise.resolve(saveTreeForReport(childId, updates, {
-        date: draftDate, officeId, baseD: initialTextRef.current, ...context
+        date: draftDate, officeId, baseD: initialTextRef.current, expectedRevision:initialSharedRevisionRef.current, ...context
     }));
 
     // ── 端末内下書き保護（手元ボード）用ヘルパー ──
     const getDraftKey = (childId) => {
-        return draftStorageKey(draftDate, officeId, childId);
+        const key = draftStorageKey(draftDate, officeId, childId);
+        return draftNamespace ? `${key}:${draftNamespace}` : key;
     };
     const clearDraft = (childId) => {
         if (!childId) return;
@@ -116,11 +124,21 @@ export default function MemoPanel({
         }
     };
 
+    const [closeRequested, setCloseRequested] = useState(false);
+    const closePendingRef = useRef(false);
     const handleClose = async () => {
-        if (child?.id && !hasConflict && hydratedDraftScope === draftScope) {
-            if (!await saveTreeDraft({ futurePlan: futurePlanContent })) return;
-        }
-        onClose();
+        if (closePendingRef.current) return;
+        closePendingRef.current = true; setCloseRequested(true);
+        try {
+            if (treeSavePromiseRef.current) await treeSavePromiseRef.current;
+            if (child?.id && !conflictActiveRef.current && hydratedDraftScope === draftScope) {
+                const patch = futurePlanContent !== initialFutureTextRef.current ? { futurePlan: futurePlanContent } : {};
+                if (latestTreeRef.current !== initialTextRef.current || Object.keys(patch).length) {
+                    if (!await saveTreeDraft(patch)) return;
+                }
+            }
+            onClose();
+        } finally { closePendingRef.current = false; setCloseRequested(false); }
     };
 
     // ==========================================
@@ -323,12 +341,15 @@ export default function MemoPanel({
     const initialTextRef = useRef('');
     const treeSaveInFlightRef = useRef(false);
     const pendingBodyRef = useRef(null);
+    const observedBodyRef = useRef('');
+    const treeSavePromiseRef = useRef(null);
+    const conflictActiveRef = useRef(false);
     const latestTreeRef = useRef(treeContent);
     latestTreeRef.current = treeContent;
 
     const retainVersions = texts => {
         try {
-            const versions = keepConflictAlternatives(localStorage, draftScope, texts);
+            const versions = keepConflictAlternatives(localStorage, draftNamespace ? `${draftScope}:${draftNamespace}` : draftScope, texts);
             setRetainedVersions(versions);
             return true;
         } catch (error) {
@@ -337,6 +358,7 @@ export default function MemoPanel({
         }
     };
     const receiveTreeConflict = (reportD, sharedD = undefined, localD = latestTreeRef.current) => {
+        conflictActiveRef.current = true;
         setHasConflict(true);
         setConflictingDbText(reportD);
         setConflictingSharedText(sharedD);
@@ -345,6 +367,8 @@ export default function MemoPanel({
     const saveTreeDraft = async (extraPatch = {}, selection) => {
         if (treeSaveInFlightRef.current) return false;
         treeSaveInFlightRef.current = true;
+        let finishSave;
+        treeSavePromiseRef.current = new Promise(resolve => { finishSave = resolve; });
         setTreeSaving(true);
         setTreeSaveError('');
         const text = selection === undefined ? latestTreeRef.current : selection;
@@ -359,9 +383,12 @@ export default function MemoPanel({
                 alternatives: [latestTreeRef.current, conflictingDbText, conflictingSharedText].filter(value => typeof value === 'string')
             } : {}) : null;
             if ('D' in patch) initialTextRef.current = saved?.D ?? text;
+            if ('futurePlan' in patch) initialFutureTextRef.current = saved?.futurePlan ?? patch.futurePlan;
+            if (Number.isSafeInteger(saved?.__revision)) initialSharedRevisionRef.current = saved.__revision;
             if (choosing) {
                 setTreeContent(text);
                 setHasConflict(false);
+                conflictActiveRef.current = false;
                 setConflictingDbText('');
                 setConflictingSharedText(null);
             }
@@ -374,6 +401,8 @@ export default function MemoPanel({
             return false;
         } finally {
             treeSaveInFlightRef.current = false;
+            treeSavePromiseRef.current = null;
+            finishSave();
             setTreeSaving(false);
         }
     };
@@ -490,21 +519,25 @@ export default function MemoPanel({
         if (isChildChanged) {
             skipSaveRef.current = true;
             setHasConflict(false);
+            conflictActiveRef.current = false;
             setConflictingDbText('');
             setConflictingSharedText(undefined);
             setTreeSaveError('');
-            try { setRetainedVersions(JSON.parse(localStorage.getItem(`tree_conflict_versions_v1_${draftScope}`) || '[]')); } catch { setRetainedVersions([]); }
+            try { setRetainedVersions(JSON.parse(localStorage.getItem(`tree_conflict_versions_v1_${draftNamespace ? `${draftScope}:${draftNamespace}` : draftScope}`) || '[]')); } catch { setRetainedVersions([]); }
 
             const dbD = result?.D || '';
+            observedBodyRef.current = dbD;
             const dbFuture = result?.futurePlan || '';
             let initialD = dbD;
             let initialFuture = dbFuture;
+            let futureBase = dbFuture;
+            initialSharedRevisionRef.current = result?.__revision || 0;
 
             // ── 手元ボード（LocalStorage）からの自動復元チェック ──
             if (child?.id) {
                 try {
                     const savedDraftStr = localStorage.getItem(getDraftKey(child.id)) ||
-                        localStorage.getItem(`tree_draft_${draftDate}_${child.id}`);
+                        (!draftNamespace ? localStorage.getItem(`tree_draft_${draftDate}_${child.id}`) : null);
                     if (savedDraftStr) {
                         const savedDraft = JSON.parse(savedDraftStr);
                         if (savedDraft.scope && savedDraft.scope !== draftScope) throw new Error('Draft context mismatch');
@@ -526,7 +559,15 @@ export default function MemoPanel({
                         } else {
                             setSelectedTags([]);
                         }
-                        // ※ 今後の予定(futurePlan)は他アプリからも編集されるため、LocalStorageで上書きせずDB最新値を優先
+                        const futureDraft = restoreFuturePlanDraft(savedDraft, dbFuture, result?.__revision || 0);
+                        if (futureDraft) {
+                            initialFuture = futureDraft.text;
+                            futureBase = futureDraft.base;
+                            initialSharedRevisionRef.current = futureDraft.revision;
+                            if (futureDraft.needsReview) setTreeSaveError('端末に今後の予定の下書きが残っています。保存済み内容も更新されています。「保存して閉じる」で両方を比較してください。');
+                        } else if (initialD !== dbD && Number.isSafeInteger(savedDraft.expectedRevision)) {
+                            initialSharedRevisionRef.current = savedDraft.expectedRevision;
+                        }
                     } else {
                         setChatText('');
                         setSelectedTags([]);
@@ -541,53 +582,53 @@ export default function MemoPanel({
             initialTextRef.current = dbD;
             setTreeContent(initialD);
 
-            initialFutureTextRef.current = initialFuture;
+            if (onDraftChange && initialSharedDraft?.scope === draftScope && typeof initialSharedDraft.futurePlan === 'string') initialFuture = initialSharedDraft.futurePlan;
+            initialFutureTextRef.current = futureBase;
             setFuturePlanContent(initialFuture);
             setHydratedDraftScope(draftScope);
         } else {
             const dbVal = result?.D || '';
-            if (dbVal !== initialTextRef.current) {
+            if (dbVal !== observedBodyRef.current) {
+                observedBodyRef.current = dbVal;
                 if (dbVal === pendingBodyRef.current || dbVal === treeContent) {
                     initialTextRef.current = dbVal;
                     pendingBodyRef.current = null;
-                } else {
-                    // Never choose either text automatically, even for the same staff name.
-                    if (!hasConflict || conflictingDbText !== dbVal) receiveTreeConflict(dbVal);
+                } else if (dbVal !== initialTextRef.current) {
+                    // Never choose either text automatically while a local edit exists.
+                    if (treeContent === initialTextRef.current && !treeSaveInFlightRef.current) {
+                        initialTextRef.current = dbVal;
+                        setTreeContent(dbVal);
+                    } else if (!hasConflict || conflictingDbText !== dbVal) receiveTreeConflict(dbVal);
                 }
             }
 
             const dbFuture = result?.futurePlan || '';
-            if (dbFuture !== initialFutureTextRef.current) {
-                // 今後の予定は他アプリからも編集されるため、外部からの変更を即座に画面へ反映
+            if (dbFuture !== initialFutureTextRef.current &&
+                (futurePlanContent === initialFutureTextRef.current || futurePlanContent === dbFuture)) {
+                // Follow saved changes only while idle, or acknowledge our own
+                // save. An unsaved future-plan draft keeps its original base.
                 setFuturePlanContent(dbFuture);
                 initialFutureTextRef.current = dbFuture;
             }
         }
-    }, [child, result, prevDraftScope, draftScope, treeContent, futurePlanContent, currentStaffName]);
+    }, [child?.id, result?.D, result?.futurePlan, prevDraftScope, draftScope]);
 
-    // ── 外部アプリ連携: tree_communications ドキュメントのリアルタイム監視 ──
-    useEffect(() => {
-        if (!child?.id || !propSelectedDate || !firestore) return;
-        const commDocRef = doc(firestore, 'children', child.id, 'app_categories', '書類管理', 'tree_communications', propSelectedDate);
-        const unsub = onSnapshot(commDocRef, (snap) => {
-            if (snap.exists()) {
-                const data = snap.data();
-                const extFuture = data.future_plan !== undefined ? data.future_plan : (data.futurePlan !== undefined ? data.futurePlan : null);
-                if (extFuture !== null && extFuture !== initialFutureTextRef.current) {
-                    console.log('[External App Sync] Detected future_plan change from tree_communications doc:', extFuture);
-                    setFuturePlanContent(extFuture);
-                    initialFutureTextRef.current = extFuture;
-                    if (onSaveTree) {
-                        onSaveTree(child.id, { futurePlan: extFuture })
-                            .catch(error => setTreeSaveError(error.message));
-                    }
-                }
-            }
-        }, (err) => {
-            console.warn('[External App Sync] tree_communications onSnapshot error:', err);
-        });
-        return () => unsub();
-    }, [child?.id, propSelectedDate]);
+    // Canonical updates arrive through the report subscription. No legacy mirror writes.
+
+    useEffect(()=>{
+        if(!hasConflict&&!treeSaving&&latestTreeRef.current===initialTextRef.current&&futurePlanContent===initialFutureTextRef.current)initialSharedRevisionRef.current=result?.__revision||0;
+    },[result?.__revision,result?.D,result?.futurePlan,hasConflict,treeSaving,futurePlanContent]);
+    useEffect(()=>{
+        const refresh=event=>{
+            const scope=event.detail?.scope;
+            if(!scope||scope.officeId!==officeId||scope.childId!==child?.id||scope.date!==propSelectedDate)return;
+            const canonical=clinicalRuntime.record(scope);if(!canonical)return;
+            const body=canonical.fields.body||'',future=canonical.fields.futurePlan||'';
+            skipSaveRef.current=true;initialTextRef.current=body;latestTreeRef.current=body;initialFutureTextRef.current=future;initialSharedRevisionRef.current=canonical.revision;
+            setTreeContent(body);setFuturePlanContent(future);setHasConflict(false);conflictActiveRef.current=false;setTreeSaveError('');
+        };
+        window.addEventListener('clinical-refresh',refresh);return()=>window.removeEventListener('clinical-refresh',refresh);
+    },[officeId,child?.id,propSelectedDate]);
 
     // ── 端末内LocalStorageへのリアルタイム即時バックアップ（手元ボードへの書き込み：ツリー通信のみ） ──
     useEffect(() => {
@@ -598,7 +639,7 @@ export default function MemoPanel({
             return;
         }
 
-        if (treeContent || chatText || selectedTags.length > 0) {
+        if (treeContent || chatText || selectedTags.length > 0 || futurePlanContent !== initialFutureTextRef.current) {
             try {
                 localStorage.setItem(getDraftKey(child.id), JSON.stringify({
                     D: treeContent,
@@ -606,6 +647,9 @@ export default function MemoPanel({
                     selectedTags: selectedTags,
                     scope: draftScope,
                     baseD: initialTextRef.current,
+                    futurePlan: futurePlanContent,
+                    baseFuturePlan: initialFutureTextRef.current,
+                    expectedRevision: initialSharedRevisionRef.current,
                     updatedAt: Date.now()
                 }));
             } catch (e) {
@@ -614,7 +658,13 @@ export default function MemoPanel({
         } else {
             clearDraft(child.id);
         }
-    }, [treeContent, chatText, selectedTags, child?.id, draftScope, hydratedDraftScope]);
+    }, [treeContent, futurePlanContent, chatText, selectedTags, child?.id, draftScope, hydratedDraftScope, treeSaving]);
+
+    // Optional local shared-gateway adapter: captures drafts without a network
+    // request so a remote update cannot replace typing during the debounce.
+    useEffect(() => {
+        if (hydratedDraftScope === draftScope) onDraftChange?.({ D: treeContent, futurePlan: futurePlanContent });
+    }, [treeContent, futurePlanContent, hydratedDraftScope, draftScope, onDraftChange]);
 
     // クラウドへの自動同期 (2000ms: タイピング一段落時に安全にクラウドへ反映)
     useEffect(() => {
@@ -630,17 +680,16 @@ export default function MemoPanel({
     }, [treeContent, child?.id, onSaveTree, result, hasConflict, treeSaveError, treeSaving, draftScope, hydratedDraftScope]);
 
     useEffect(() => {
-        if (!child?.id || hasConflict || treeSaveError || hydratedDraftScope !== draftScope) return;
+        if (!child?.id || hasConflict || treeSaveError || treeSaving || hydratedDraftScope !== draftScope) return;
         const currentFuture = result?.futurePlan || '';
         
         if (futurePlanContent !== currentFuture) {
             const timer = setTimeout(() => {
-                onSaveTree(child.id, { futurePlan: futurePlanContent })
-                    .catch(error => setTreeSaveError(error.message));
+                void saveTreeDraft({ futurePlan: futurePlanContent });
             }, 800);
             return () => clearTimeout(timer);
         }
-    }, [futurePlanContent, child?.id, onSaveTree, result, hasConflict, treeSaveError, draftScope, hydratedDraftScope]);
+    }, [futurePlanContent, child?.id, onSaveTree, result, hasConflict, treeSaveError, treeSaving, draftScope, hydratedDraftScope]);
 
 
     // 児童が選択されていない場合は非表示
@@ -692,8 +741,8 @@ export default function MemoPanel({
                     >
                         <HelpCircle className="w-4 h-4 md:w-4.5 md:h-4.5" />
                     </button>
-                    <button onClick={handleClose} className="p-1.5 hover:bg-white/10 rounded-lg transition-all shadow-sm active:scale-90 text-white">
-                        <X className="w-4 h-4 md:w-4.5 md:h-4.5" />
+                    <button disabled={closeRequested} aria-label={closeRequested ? '保存して閉じる処理中' : '閉じる'} onClick={handleClose} className="p-1.5 hover:bg-white/10 rounded-lg transition-all shadow-sm active:scale-90 text-white disabled:opacity-50">
+                        {closeRequested ? <span className="text-xs">保存中…</span> : <X className="w-4 h-4 md:w-4.5 md:h-4.5" />}
                     </button>
                 </div>
             </div>
@@ -1096,7 +1145,7 @@ export default function MemoPanel({
                                     title="現在の内容を保存して閉じます"
                                 >
                                     <Check className="w-4 h-4" />
-                                    <span>保存して閉じる</span>
+                                    <span>{closeRequested ? '保存中…' : '保存して閉じる'}</span>
                                 </button>
                                 <button
                                     type="button"
@@ -1200,6 +1249,7 @@ export default function MemoPanel({
                                         {futurePlanContent.length} / 80文字
                                     </span>
                                 </div>
+                                {treeSaveError && <p role="alert" className="text-xs font-bold text-red-600">{treeSaveError}</p>}
                                 <div className="relative w-full min-h-[120px] flex-1 flex flex-col bg-white border-2 border-slate-100 rounded-2xl focus-within:border-wood-400 focus-within:ring-4 focus-within:ring-wood-50 transition-all shadow-inner overflow-hidden">
                                     <textarea
                                         value={futurePlanContent}
@@ -1223,7 +1273,7 @@ export default function MemoPanel({
                                     className="px-5 py-2.5 rounded-xl font-black text-xs shadow-md transition-all active:scale-95 flex items-center justify-center gap-1.5 bg-wood-600 hover:bg-wood-700 text-white shadow-md"
                                 >
                                     <Check className="w-4 h-4" />
-                                    <span>保存して閉じる</span>
+                                    <span>{closeRequested ? '保存中…' : '保存して閉じる'}</span>
                                 </button>
                             </div>
                         </div>

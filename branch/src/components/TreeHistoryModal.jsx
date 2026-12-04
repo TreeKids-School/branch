@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { collection, doc, documentId, getDocFromServer, getDocs, getDocsFromServer, limit, orderBy, query, startAfter, where } from 'firebase/firestore';
+import { collection, doc, documentId, getDocFromServer, getDocs, getDocsFromServer, limit, orderBy, query, startAfter, where } from '../lib/clinicalFirestore';
 import { AlertCircle, Calendar, History, Loader2, RefreshCw, X } from 'lucide-react';
 import { firestore } from '../firebase';
 import { lockErrorMessage } from '../utils/editLocks';
@@ -69,16 +69,16 @@ export default function TreeHistoryModal({ child, officeId, untilDate, onClose, 
         setLoading(true);
         setError(null);
         try {
-            const ref = collection(firestore, 'children', child.id, 'app_categories', '書類管理', 'tree_communications');
+            const ref = collection(firestore,'communicationRecords'); const prefix=officeId+'~'+child.id+'~';
             const [year, month] = untilDate.split('-').map(Number);
             const monthEnd = new Date(Date.UTC(year, month, 0, 12)).toISOString().slice(0, 10);
             // Find the stopping date with one read. Fetch bounded calendar months in
             // ascending order; descending name queries need an index in this database.
             if (reset || !oldestDateRef.current) {
                 const first = await getDocs(query(ref,
-                    where(documentId(), '<=', monthEnd), orderBy(documentId(), 'asc'), limit(1)));
+                    where(documentId(),'>=',prefix),where(documentId(), '<=', prefix+monthEnd), orderBy(documentId(), 'asc'), limit(1)));
                 if (!mountedRef.current) return;
-                oldestDateRef.current = first.docs[0]?.id || null;
+                oldestDateRef.current = first.docs[0]?.data().scope.date || null;
                 if (!oldestDateRef.current) {
                     setRecords([]);
                     setHasMore(false);
@@ -91,8 +91,8 @@ export default function TreeHistoryModal({ child, officeId, untilDate, onClose, 
             startDate.setUTCDate(1);
             const fromDate = startDate.toISOString().slice(0, 10);
             const constraints = [
-                where(documentId(), '>=', fromDate),
-                where(documentId(), '<=', endDate),
+                where(documentId(), '>=', prefix+fromDate),
+                where(documentId(), '<=', prefix+endDate),
                 orderBy(documentId(), 'asc'),
                 limit(PAGE_SIZE)
             ];
@@ -101,9 +101,9 @@ export default function TreeHistoryModal({ child, officeId, untilDate, onClose, 
             const page = [...snapshot.docs].reverse().slice(0, PAGE_SIZE);
             const entries = page.flatMap(doc => {
                 const data = doc.data();
-                const text = typeof data.tree_comm_text === 'string' ? data.tree_comm_text : '';
-                return /^\d{4}-\d{2}-\d{2}$/.test(doc.id) && text.trim()
-                    ? [{ date: doc.id, text }] : [];
+                const text = typeof data.fields?.body === 'string' ? data.fields.body : '';
+                return /^\d{4}-\d{2}-\d{2}$/.test(data.scope.date) && text.trim()
+                    ? [{ date: data.scope.date, text }] : [];
             });
             setRecords(previous => reset ? entries : [...previous, ...entries]);
             if (reset) {
@@ -164,13 +164,13 @@ export default function TreeHistoryModal({ child, officeId, untilDate, onClose, 
         setSearching(true);
         setSearchError(null);
         try {
-            const ref = collection(firestore, 'children', child.id, 'app_categories', '書類管理', 'tree_communications');
-            const snapshot = await getDocsFromServer(query(ref, orderBy(documentId(), 'asc'),
+            const ref = collection(firestore,'communicationRecords'); const prefix=officeId+'~'+child.id+'~';
+            const snapshot = await getDocsFromServer(query(ref,where(documentId(),'>=',prefix),where(documentId(),'<=',prefix+'2099-12-31'), orderBy(documentId(), 'asc'),
                 ...(searchCursorRef.current ? [startAfter(searchCursorRef.current)] : []), limit(100)));
             if (!mountedRef.current) return;
             const entries = snapshot.docs.flatMap(item => {
-                const text = item.data().tree_comm_text;
-                return /^\d{4}-\d{2}-\d{2}$/.test(item.id) && typeof text === 'string' && text.trim() ? [{ date: item.id, text }] : [];
+                const text = item.data().fields?.body;
+                return /^\d{4}-\d{2}-\d{2}$/.test(item.data().scope.date) && typeof text === 'string' && text.trim() ? [{ date: item.data().scope.date, text }] : [];
             });
             setCandidateRecords(previous => [...previous, ...entries]);
             searchCursorRef.current = snapshot.docs.at(-1) || searchCursorRef.current;

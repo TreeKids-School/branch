@@ -3,7 +3,7 @@ import {
     X, FileSpreadsheet, Upload, CheckCircle2, AlertTriangle, Check, 
     Loader2, ShieldAlert, RefreshCw, Filter, Info, Lock, AlertCircle, Users
 } from 'lucide-react';
-import { doc, setDoc } from 'firebase/firestore';
+import { doc, setDoc } from '../lib/clinicalFirestore';
 
 const SLOT_LIMIT = 10; // 定員（10名）
 

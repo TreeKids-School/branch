@@ -1,3 +1,4 @@
+import {clinicalRuntime} from './lib/clinicalFirestore';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -13,7 +14,7 @@ import HelpGuide from './components/HelpGuide';
 import Login from './components/Login';
 import { auth, firestore } from './firebase';
 import { onAuthStateChanged, signOut, signInWithEmailAndPassword } from 'firebase/auth';
-import { doc, onSnapshot, setDoc, updateDoc, deleteField, runTransaction, FieldPath } from 'firebase/firestore';
+import { doc, onSnapshot, setDoc, updateDoc, deleteField, runTransaction, FieldPath } from './lib/clinicalFirestore';
 import { callStorage } from './hooks/useStorage';
 import { APP_VERSION, STAFF_OPTIONS, parseForceSheet, buildForceSheet, getStaffInstruction, getRoleFromPost } from './app_constants';
 import { defaultPrompts } from './constants/defaultPrompts';
@@ -31,6 +32,10 @@ import BackupImportModal from './components/BackupImportModal';
 import TreeHistoryModal from './components/TreeHistoryModal';
 import MonthlyAuditModal from './components/MonthlyAuditModal';
 import MonthlyAuditMenuButton from './components/MonthlyAuditMenuButton';
+import StaffTasksModal from './components/StaffTasksModal';
+import StaffTaskAvatar from './components/StaffTaskAvatar';
+import { futurePlanAssignees } from './utils/staffTasks';
+import { staffTaskStore } from './utils/staffTaskStore';
 
 import { printAllDocuments, GROUP1_ITEMS, GROUP2_ITEMS } from './utils/print';
 import { toCSV } from './utils/csv';
@@ -91,11 +96,11 @@ const roundTo5Minutes = (timeStr) => {
 const cn = (...classes) => classes.filter(Boolean).join(' ');
 
 // ── メインアプリケーション ──────────────────────────────────────────────────
-export default function App() {
+export default function App({ storage = callStorage, subscribeDocument = onSnapshot, editorLocks = editLocks, communicationDrafts, initialDate, taskStore = staffTaskStore } = {}) {
     // 1. All States (Restored and gathered at the very top)
     const [user, setUser] = useState(null);
     const [authLoading, setAuthLoading] = useState(true);
-    const [selectedDate, setSelectedDate] = useState(localDateString);
+    const [selectedDate, setSelectedDate] = useState(() => initialDate || localDateString());
     const [children, setChildren] = useState([]);
     const [toast, setToast] = useState(null);
     const [results, setResults] = useState({});
@@ -107,6 +112,16 @@ export default function App() {
     const [okWords, setOkWords] = useState([]);
     const [showLogModal, setShowLogModal] = useState(false);
     const [showMonthlyAudit, setShowMonthlyAudit] = useState(false);
+    const [showStaffTasks, setShowStaffTasks] = useState(false);
+    const [taskChildId, setTaskChildId] = useState('');
+    const [taskSnapshot, setTaskSnapshot] = useState(null);
+    const taskRequestGeneration = useRef(0);
+    const [wideTaskColumn, setWideTaskColumn] = useState(() => window.innerWidth >= 1024);
+    useEffect(() => {
+        const resize = () => setWideTaskColumn(window.innerWidth >= 1024);
+        window.addEventListener('resize', resize);
+        return () => window.removeEventListener('resize', resize);
+    }, []);
     const [summaryC, setSummaryC] = useState('');
     const [dailyMessages, setDailyMessages] = useState({});
     const [dailyTable, setDailyTable] = useState({});
@@ -192,6 +207,7 @@ export default function App() {
             return null;
         }
     });
+    clinicalRuntime.setOffice(selectedOffice?.id);
     const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
     // 事業所変更時にテーマカラー（メインカラー）を動的に適用
@@ -306,12 +322,12 @@ export default function App() {
         if (!user) throw Object.assign(new Error('Not signed in'), { code: 'unauthenticated' });
         if (!selectedOffice) throw Object.assign(new Error('No office selected'), { code: 'office-required' });
         const reportId = getReportId();
-        const result = await editLocks.acquire(reportId, childId, user, getCurrentStaffName());
+        const result = await editorLocks.acquire(reportId, childId, user, getCurrentStaffName());
         if (result.status === 'acquired') {
             heldLocksRef.current.set(childId, { reportId, userId: user.uid });
         }
         return result;
-    }, [user, selectedOffice, getReportId, getCurrentStaffName]);
+    }, [user, selectedOffice, getReportId, getCurrentStaffName, editorLocks]);
 
     // Release lock
     const releaseLock = useCallback(async (childId) => {
@@ -328,14 +344,14 @@ export default function App() {
             }
             console.log('[Lock Release] Pending saves completed. Releasing lock now.');
             
-            await editLocks.release(heldLock.reportId, childId, heldLock.userId);
+            await editorLocks.release(heldLock.reportId, childId, heldLock.userId);
             if (heldLocksRef.current.get(childId) === heldLock) {
                 heldLocksRef.current.delete(childId);
             }
         } catch (e) {
             console.log('Failed to release lock:', e.message);
         }
-    }, []);
+    }, [editorLocks]);
 
     // Handle opening a child's memo panel with pre-acquisition lock sync check
     const handleOpenChildPanel = async (childId, tab) => {
@@ -577,7 +593,34 @@ export default function App() {
     // --- Hooks (MUST be called before any early returns) ---
 
     // Storage helper
-    const cs = useCallback((p) => callStorage(p, () => { }, () => { }), []);
+    const cs = useCallback((p) => storage(p, () => { }, () => { }), [storage]);
+    useEffect(()=>{
+        let alive=true;
+        const refreshCanonicalReport=event=>{const scope=event.detail?.scope;if(!scope||scope.date!==selectedDate||scope.officeId!==selectedOffice?.id)return;cs({action:'getReport',date:scope.date,officeId:scope.officeId}).then(data=>{if(alive&&data)setResults(data.results||{});}).catch(error=>console.warn('Canonical refresh failed',error));};
+        window.addEventListener('clinical-refresh',refreshCanonicalReport);return()=>{alive=false;window.removeEventListener('clinical-refresh',refreshCanonicalReport);};
+    },[cs,selectedDate,selectedOffice?.id]);
+
+
+    const taskMonth = selectedDate.slice(0, 7);
+    const taskStaffIds = JSON.stringify([...new Set(staffList.map(staff => staff.id))].sort());
+    const taskScopeKey = JSON.stringify([user?.uid, selectedOffice?.id, taskMonth, taskStaffIds]);
+    const taskData = taskSnapshot?.key === taskScopeKey ? taskSnapshot : null;
+    const loadStaffTasks = useCallback(async (refresh = false) => {
+        if (!user?.uid || !selectedOffice?.id || !staffList.length) return;
+        const generation = ++taskRequestGeneration.current;
+        setTaskSnapshot(previous => ({ key: taskScopeKey, loading: true, error: '', tasks: previous?.key === taskScopeKey ? previous.tasks : [] }));
+        try {
+            const value = await taskStore.load({ userId: user.uid, projectId: firestore.app.options.projectId,
+                officeId: selectedOffice.id, month: taskMonth }, JSON.parse(taskStaffIds), { refresh });
+            if (taskRequestGeneration.current === generation) setTaskSnapshot({ ...value, key: taskScopeKey, loading: false, error: '' });
+        } catch (error) {
+            if (taskRequestGeneration.current === generation) setTaskSnapshot({ key: taskScopeKey, tasks: [], loading: false, error: error.message || 'タスクを取得できませんでした。' });
+        }
+    }, [taskScopeKey, taskStore]);
+    useEffect(() => {
+        if (activeTableTab === 'futurePlan' || wideTaskColumn || showStaffTasks) loadStaffTasks();
+        return () => { taskRequestGeneration.current++; };
+    }, [loadStaffTasks, activeTableTab, wideTaskColumn, showStaffTasks]);
 
     // 1. Data Fetching Callback
     const fetchDailyData = useCallback(async (dateString, officeId) => {
@@ -740,7 +783,7 @@ export default function App() {
     useEffect(() => {
         if (!firestore) return;
         const lockRef = doc(firestore, 'meta', 'importLock');
-        const unsub = onSnapshot(lockRef, (snap) => {
+        const unsub = subscribeDocument(lockRef, (snap) => {
             if (snap.exists()) {
                 const data = snap.data();
                 const now = Date.now();
@@ -766,7 +809,7 @@ export default function App() {
 
         // 1. Reports コレクションのリアルタイム同期リスナー登録
         const reportDocRef = doc(firestore, 'reports', reportId);
-        const unsubscribeReport = onSnapshot(reportDocRef, (snap) => {
+        const unsubscribeReport = subscribeDocument(reportDocRef, (snap) => {
             if (!isCurrentReport()) return;
             if (isSandboxMode) {
                 console.log('[Sandbox] onSnapshot update ignored');
@@ -811,7 +854,7 @@ export default function App() {
         // 2. Attendance コレクションのリアルタイム同期リスナー登録
         const attendanceId = selectedOffice.id ? `${selectedOffice.id}_${selectedDate}` : selectedDate;
         const attendanceDocRef = doc(firestore, 'attendance', attendanceId);
-        const unsubscribeAttendance = onSnapshot(attendanceDocRef, (snap) => {
+        const unsubscribeAttendance = subscribeDocument(attendanceDocRef, (snap) => {
             if (!isCurrentReport()) return;
             if (isSandboxMode) {
                 console.log('[Sandbox] onSnapshot attendance ignored');
@@ -842,7 +885,7 @@ export default function App() {
         // 3. changeLogs コレクションのリアルタイム同期リスナー登録
         const logDocId = selectedOffice.id ? `${selectedOffice.id}_${selectedDate}` : selectedDate;
         const changeLogsDocRef = doc(firestore, 'changeLogs', logDocId);
-        const unsubscribeChangeLogs = onSnapshot(changeLogsDocRef, (snap) => {
+        const unsubscribeChangeLogs = subscribeDocument(changeLogsDocRef, (snap) => {
             if (!isCurrentReport()) return;
             if (isSandboxMode) return;
             if (snap.exists()) {
@@ -861,13 +904,13 @@ export default function App() {
             unsubscribeAttendance();
             unsubscribeChangeLogs();
         };
-    }, [selectedDate, selectedOffice, user, isSandboxMode, reportToken]);
+    }, [selectedDate, selectedOffice, user, isSandboxMode, reportToken, subscribeDocument]);
 
     // 挨拶テンプレのリアルタイム同期
     useEffect(() => {
         if (!user) return;
         const ref = doc(firestore, 'meta', 'greeting_templates');
-        const unsubscribeTemplates = onSnapshot(ref, (snap) => {
+        const unsubscribeTemplates = subscribeDocument(ref, (snap) => {
             if (snap.exists()) {
                 setGreetingTemplates(snap.data() || {});
             } else {
@@ -883,7 +926,7 @@ export default function App() {
     useEffect(() => {
         if (!user) return;
         const ref = doc(firestore, 'meta', 'ok_words');
-        const unsubscribeOkWords = onSnapshot(ref, (snap) => {
+        const unsubscribeOkWords = subscribeDocument(ref, (snap) => {
             if (snap.exists()) {
                 setOkWords(snap.data().words || []);
             } else {
@@ -899,7 +942,7 @@ export default function App() {
     useEffect(() => {
         if (!user) return;
         const ref = doc(firestore, 'meta', 'tag_settings');
-        const unsubscribeTagSettings = onSnapshot(ref, (snap) => {
+        const unsubscribeTagSettings = subscribeDocument(ref, (snap) => {
             if (snap.exists()) {
                 const data = snap.data();
                 if (Array.isArray(data.tags) && data.tags.length > 0) {
@@ -1210,7 +1253,7 @@ export default function App() {
         }
     };
 
-    const saveDailyDataGranular = async ({ childId, result, tableRow, messagesList, writeContext = {} }) => {
+    const saveDailyDataGranular = async ({ childId, result, tableRow, tablePatch, messagesList, writeContext = {} }) => {
         requireCurrentReport();
         setIsSyncing(true);
         
@@ -1383,6 +1426,7 @@ export default function App() {
                 officeId: selectedOffice?.id,
                 childId,
                 tableRow,
+                tablePatch,
                 messagesList,
                 childrenList: children
             }));
@@ -1444,7 +1488,7 @@ export default function App() {
                 restoredResult.staffName = staffName;
                 
                 updatePayload = { ...updatePayload, action: 'saveChildResultPatch',
-                    patch: { [log.field]: prevVal, staffName }, baseD: currentResult.D || '' };
+                    patch: { [log.field]: prevVal, staffName }, baseD: currentResult.D || '', expectedRevision:currentResult.__revision||0 };
             } else if (log.type === 'tableRow') {
                 const currentTableRow = dailyTable[childId] || {};
                 currVal = currentTableRow[log.field] || '';
@@ -1452,6 +1496,7 @@ export default function App() {
                 
                 setDailyTable(prev => ({ ...prev, [childId]: restoredTableRow }));
                 updatePayload.tableRow = restoredTableRow;
+                updatePayload.tablePatch = { [log.field]: prevVal };
             } else if (log.type === 'messagesList') {
                 const currentMessages = dailyMessages[childId] || [];
                 currVal = `（メッセージ数: ${currentMessages.length}件）`;
@@ -1766,7 +1811,7 @@ export default function App() {
                 isPressing.current[childId] = false;
                 setPressingChildId(null);
                 
-                setTreeHistoryChild({ child: targetChild, currentStatus: type });
+                setStatusMenuChild({ child: targetChild, currentStatus: type });
             }
         }, triggerTime);
     };
@@ -1801,14 +1846,14 @@ export default function App() {
         const childRow = { ...(dailyTable[childId] || {}), ...data };
         const newTable = { ...dailyTable, [childId]: childRow };
         setDailyTable(newTable);
-        await saveDailyDataGranular({ childId, tableRow: childRow });
+        await saveDailyDataGranular({ childId, tableRow: childRow, tablePatch: data });
     };
 
     const handleAssignStaff = async (childId, staffName) => {
         const childRow = { ...(dailyTable[childId] || {}), assignedStaff: staffName };
         const newTable = { ...dailyTable, [childId]: childRow };
         setDailyTable(newTable);
-        await saveDailyDataGranular({ childId, tableRow: childRow });
+        await saveDailyDataGranular({ childId, tableRow: childRow, tablePatch: { assignedStaff: staffName } });
 
         // Changing an assigned staff member must not edit the communication body.
     };
@@ -2238,7 +2283,7 @@ export default function App() {
                     const hasPrefix = m.text && m.text.includes('【プログラム】');
                     return hasTag || hasPrefix;
                 }).map(m => { let t = m.text.trim(); if (m.tag && !t.includes(m.tag)) t = `${m.tag}${t}`; return t; }).filter(t => t).join(' / ');
-                const futureText = msgs.filter(m => m.tag === '【今後の予定】' || (m.text && m.text.includes('【今後の予定】'))).map(m => m.text).join(' | ');
+                const futureText = result.futurePlan ?? msgs.filter(m => m.tag === '【今後の予定】' || (m.text && m.text.includes('【今後の予定】'))).map(m => m.text).join(' | ');
                 const remarksText = msgs.filter(m => m.tag === '【備考】' || (m.text && m.text.startsWith('【備考】'))).map(m => m.text).join(' | ');
                 
                 let restoreJSON = '';
@@ -2488,7 +2533,7 @@ export default function App() {
 
                         <div className="w-px h-6 bg-slate-200 hidden md:block" />
 
-                        <MonthlyAuditMenuButton onOpen={() => setShowMonthlyAudit(true)} disabled={!user || !selectedOffice?.id} />
+                        <MonthlyAuditMenuButton onOpen={() => setShowMonthlyAudit(true)} onOpenTasks={() => { setTaskChildId(''); setShowStaffTasks(true); }} disabled={!user || !selectedOffice?.id} />
 
                         <div className="flex flex-col items-end gap-0.5">
                             <div className="flex items-center gap-1">
@@ -3230,7 +3275,10 @@ export default function App() {
                                                 </div>
                                             </div>
                                         </th>
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[14%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'futurePlan' ? 'table-cell' : 'hidden'} lg:table-cell`}>今後の予定</th>
+                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[14%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'futurePlan' ? 'table-cell' : 'hidden'} lg:table-cell`}>今後の予定
+                                            {taskData?.loading && <span className="block font-normal mt-1">担当を取得中…</span>}
+                                            {taskData?.error && <button className="block mx-auto text-red-600 mt-1 underline" onClick={() => loadStaffTasks(true)} title={taskData.error}>担当を取得できませんでした・再読込</button>}
+                                        </th>
                                         <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[14%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'remarks' ? 'table-cell' : 'hidden'} lg:table-cell`}>備考</th>
                                     </tr>
                                 </thead>
@@ -3289,7 +3337,7 @@ export default function App() {
                                                                     onContextMenu={(e) => {
                                                                         if (!isPlaceholder) e.preventDefault();
                                                                     }}
-                                                                    title={isPlaceholder ? '児童を追加' : 'クリックで編集・長押しでツリー通信の履歴'}
+                                                                    title={isPlaceholder ? '児童を追加' : 'クリックで編集・長押しで欠席や担当スタッフを変更'}
                                                                     className={`flex-1 text-left transition-colors flex flex-col min-w-0 longpress-safe select-none ${isLocked ? 'text-slate-400' : isPlaceholder ? 'text-slate-300 cursor-pointer hover:text-tree-600 hover:bg-slate-50/50' : 'hover:text-tree-600'}`}>
                                                                     <span className="whitespace-nowrap font-black block text-sm md:text-base flex items-center gap-1.5">
                                                                         {lockingChildId === child.id && <Loader2 className="w-3.5 h-3.5 animate-spin text-tree-600" />}
@@ -3483,6 +3531,9 @@ export default function App() {
                                                     {!isPlaceholder && (
                                                         <div className="tracking-tight whitespace-pre-wrap break-all text-slate-600">
                                                             {results[child.id]?.futurePlan || ''}
+                                                            {!taskData?.loading && !taskData?.error && futurePlanAssignees(taskData?.tasks || [], { officeId: selectedOffice?.id, date: selectedDate, childId: child.id }).length > 0 && <div className="flex flex-wrap gap-1.5 mt-2 not-italic">
+                                                                {futurePlanAssignees(taskData.tasks, { officeId: selectedOffice?.id, date: selectedDate, childId: child.id }).map(task => <StaffTaskAvatar key={task.staffId} staff={staffList.find(staff => staff.id === task.staffId)} staffId={task.staffId} date={selectedDate} onClick={() => { setTaskChildId(child.id); setShowStaffTasks(true); }} />)}
+                                                            </div>}
                                                         </div>
                                                     )}
                                                 </td>
@@ -3565,7 +3616,7 @@ export default function App() {
                                             onContextMenu={(e) => e.preventDefault()}
                                         >
                                             {name}
-                                            <span className="text-[10px] text-apple-400 font-bold ml-2">キャンセル待ち (長押しで履歴・スワイプで変更)</span>
+                                            <span className="text-[10px] text-apple-400 font-bold ml-2">キャンセル待ち (長押しで状態・担当を変更)</span>
                                         </span>
                                         <button 
                                             onClick={() => removeChild(child.id)} 
@@ -3639,7 +3690,7 @@ export default function App() {
                                             onContextMenu={(e) => e.preventDefault()}
                                         >
                                             {name}
-                                            <span className="text-[10px] text-wood-400 font-bold ml-2">欠席 (長押しで履歴・スワイプで変更)</span>
+                                            <span className="text-[10px] text-wood-400 font-bold ml-2">欠席 (長押しで状態・担当を変更)</span>
                                         </span>
                                         <button 
                                             onClick={() => removeChild(child.id)} 
@@ -3664,6 +3715,10 @@ export default function App() {
                     )} style={{ backgroundColor: 'rgba(255, 255, 255, 0.95)' }}>
                         {(selectedChildId || (isPanelClosing && lastPanelData?.memo)) && !selectedDocChildId && (
                             <MemoPanel
+                                initialSharedDraft={communicationDrafts?.initialDraft(selectedChildId || lastPanelData?.memo, { date: selectedDate, officeId: selectedOffice?.id })}
+                                externalSyncEnabled={false}
+                                draftNamespace={communicationDrafts?.namespace || ''}
+                                onDraftChange={communicationDrafts ? patch => communicationDrafts.trackDraft(selectedChildId || lastPanelData?.memo, patch, { date: selectedDate, officeId: selectedOffice?.id }) : undefined}
                                 key={`${reportKey}:${selectedChildId || lastPanelData?.memo}`}
                                 child={children.find(c => c.id === (selectedChildId || lastPanelData?.memo))}
                                 messages={dailyMessages[selectedChildId || lastPanelData?.memo] || []}
@@ -3679,7 +3734,7 @@ export default function App() {
                                 onSaveTree={(id, res, sourceContext) => {
                                     if (sourceContext?.date !== selectedDate || (sourceContext.officeId || '') !== (selectedOffice?.id || '')) throw Object.assign(new Error('日付・事業所が切り替わったため保存を中止しました。'), { code: 'report-context-changed' });
                                     return saveResults({ ...results, [id]: res }, summaryC, id,
-                                        { baseD: sourceContext.baseD, baseSharedD: sourceContext.baseSharedD,
+                                        { expectedRevision:sourceContext.expectedRevision,baseD: sourceContext.baseD, baseSharedD: sourceContext.baseSharedD,
                                             alternatives: sourceContext.alternatives, patch: { ...res, staffName: getCurrentStaffName() } });
                                 }}
                                 onClose={handlePanelClose}
@@ -3716,6 +3771,7 @@ export default function App() {
             </div>
 
             {/* Modals */}
+            {showStaffTasks && user && selectedOffice && <StaffTasksModal key={taskScopeKey} date={selectedDate} officeName={selectedOffice.name} tasks={taskData?.tasks || []} staffList={staffList} loading={!taskData || taskData.loading} error={taskData?.error} fetchedAt={taskData?.fetchedAt} initialChildId={taskChildId} onRefresh={() => loadStaffTasks(true)} onClose={() => setShowStaffTasks(false)} />}
             {showMonthlyAudit && user && selectedOffice && <MonthlyAuditModal
                 key={`${user.uid}:${selectedOffice.id}`}
                 office={selectedOffice} userId={user.uid} projectId={firestore.app.options.projectId}
@@ -3877,6 +3933,9 @@ export default function App() {
                                     </div>
                                 </div>
                             </div>
+                        </div>
+                        <div className="px-6 pb-4 bg-slate-50/50">
+                            <button onClick={() => { setTreeHistoryChild(statusMenuChild); setStatusMenuChild(null); }} className="w-full border border-tree-200 bg-tree-50 hover:bg-tree-100 text-tree-800 rounded-xl p-3 text-xs font-bold">ツリー通信の履歴を見る</button>
                         </div>
                         {/* Footer */}
                         <div className="p-4 bg-white border-t border-slate-100 flex items-center justify-center flex-shrink-0">
@@ -4125,6 +4184,10 @@ export default function App() {
                             <span>変更履歴</span>
                         </button>
 
+                        <button onClick={() => { setTaskChildId(''); setShowStaffTasks(true); setIsMobileMenuOpen(false); }} disabled={!user || !selectedOffice?.id}
+                            className="w-full px-4 py-2.5 hover:bg-tree-50 text-slate-600 hover:text-tree-700 rounded-xl font-bold text-xs transition-all flex items-center gap-3 disabled:opacity-40">
+                            <ClipboardList className="w-4 h-4 text-tree-600" /><span>スタッフのタスク</span>
+                        </button>
                         <button
                             onClick={() => { setShowMonthlyAudit(true); setIsMobileMenuOpen(false); }}
                             disabled={!user || !selectedOffice?.id}

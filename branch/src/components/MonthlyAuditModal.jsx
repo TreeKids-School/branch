@@ -8,7 +8,7 @@ import { auditEvidenceKey } from '../utils/auditCorrection';
 
 const SYMBOL_CLASS = { '×': 'text-red-600', '△': 'text-green-600', '●': 'text-slate-800', '—': 'text-blue-600' };
 const SYMBOL_LABEL = { '×': '別日の日誌または共有先に同文あり', '△': '同日のチャットメモとの一致未確認', '●': '同日のチャットメモと全文または一文が一致', '—': 'チャットメモなし' };
-const COPY_LABEL = { report: '日誌の本文', legacy: '共有先の本文（日付のみID）', office: '共有先の本文（事業所付きID）' };
+const COPY_LABEL = { report: '正本の本文', legacy: '旧共有先の本文（日付のみID）', office: '旧共有先の本文（事業所付きID）' };
 const ITEM_LABEL = { matched: 'メモ全文が一致', partial: 'メモ内の一文が一致', unmatched: '一致未確認', short: '短文のため判定対象外' };
 const timeLabel = value => value ? new Date(value).toLocaleString('ja-JP') : '';
 const isIndividualDay = date => [4, 6].includes(new Date(`${date}T00:00:00Z`).getUTCDay());
@@ -197,7 +197,7 @@ export default function MonthlyAuditModal({ office, userId, projectId, selectedD
                     <span className="inline-flex items-center gap-1 text-purple-800"><span className="w-3 h-3 rounded-sm bg-purple-100 border border-purple-200" />木・土：個別療育</span>
                 </div>
                 <p className="text-[11px] text-slate-500 leading-5">●はタグを問わず、同日のメモ全文（8文字以上）または一文（12文字以上）が通信に含まれる場合です。句読点・空白等の表記差は除いて比較します。言い換え・短文は△になる場合があります。×を優先表示。空欄は記録なし。記号を押すと根拠を表示します。</p>
-                <p className="text-[11px] text-slate-500 leading-5">◆は同じ児童・同じ日の「日誌の本文」と「受け渡し用の本文」に文字の違いがある場合です（空白や改行の差も含む）。プログラムの判定には使いません。共有先が未確認・取得失敗・未登録の場合は、一致と判定しません。</p>
+                <p className="text-[11px] text-slate-500 leading-5">◆は同じ児童・同じ日の正本と旧共有先に残る本文の違いです。旧共有先は過去の調査用で、通常の保存では更新しません。違いだけで誤保存とは判定できません。未確認・取得失敗・未登録は一致扱いにしません。</p>
                 <p className="text-[11px] text-slate-500 leading-5">記号は出席を表しません。欠席・キャンセル待ち・名簿登録なしの日に残った本文も調査のため表示します。「欠」「待」「外」はその日の登録状態です。古い取得データは詳細から日報1件を再取得して確認できます。</p>
                 {snapshot && Object.values(snapshot.reports).some(report => report.exists && !report.allMessages) && <p className="text-xs text-orange-700">以前の取得データは学習タグのメモだけです。「日報を再取得」でタグ不問の全メモを照合できます。</p>}
                 {loaded?.scopeKey === scopeKey && <p role="status" className="text-xs text-slate-600">{loaded.source === 'cache' ? '取得済みデータを使用（再読み取りなし）' : `今回の日報取得：${loaded.networkReads}件`} · 取得日時：{timeLabel(loaded.snapshot.fetchedAt)}{loaded.memoryOnly ? ' · 端末への保存ができないため、この起動中だけ再利用します' : ' · 端末内に保持済み'}。最新にする場合だけ再取得してください。</p>}
@@ -259,7 +259,7 @@ export default function MonthlyAuditModal({ office, userId, projectId, selectedD
                         {proposal && <section aria-label="本文修正の最終確認" className="rounded-xl border-2 border-amber-400 bg-amber-50 p-3 mb-3">
                             <h4 className="font-black text-sm">この児童・この日の本文を修正します</h4>
                             <p className="font-bold mt-1">{proposal.officeName} · {proposal.name} · {proposal.request.date}</p>
-                            <p className="mt-1">採用元：{COPY_LABEL[proposal.request.variant]}。日誌と同日の受け渡し用2か所をこの本文に統一します。変更前の3本文は履歴に残します。</p>
+                            <p className="mt-1">採用元：{COPY_LABEL[proposal.request.variant]}。同じ児童・日付の正本だけを変更し、正本の変更前後は履歴に残します。旧共有先の2か所は変更しません。</p>
                             {proposal.request.allowLimitedEvidence && <p className="font-bold text-amber-900 mt-2">今回の特例：取得済みの限られた材料から候補を選びました。保存時には最新データで一致件数を再確認します。本文が変わった場合や候補が最多でなくなった場合は止めます。</p>}
                             <div className="grid md:grid-cols-2 gap-3 mt-2"><div><p className="font-bold">現在の日誌本文</p><p className="whitespace-pre-wrap leading-6 max-h-48 overflow-auto bg-white p-2 rounded">{proposal.request.baseD || '（空の本文）'}</p></div><div><p className="font-bold">反映する本文</p><p className="whitespace-pre-wrap leading-6 max-h-48 overflow-auto bg-white p-2 rounded">{proposal.text}</p></div></div>
                             <div className="flex gap-2 mt-3"><button disabled={correctionSaving} onClick={confirmCorrection} className="rounded-lg bg-amber-800 text-white px-3 py-2 font-bold disabled:opacity-40">{correctionSaving ? '変更確認・履歴保存中…' : `履歴を残して${proposal.request.date}に反映する`}</button><button disabled={correctionSaving} onClick={() => setProposal(null)} className="border rounded-lg bg-white px-3 py-2">キャンセル</button></div>

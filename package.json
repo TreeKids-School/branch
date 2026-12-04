@@ -4,6 +4,10 @@
     "description": "Care Record Pro with Firebase Storage and Encryption",
     "dependencies": {},
     "scripts": {
-        "build": "mkdir -p dist && cp index.html logo.png 404.html _redirects dist/"
+        "build": "mkdir -p dist && cp index.html logo.png 404.html _redirects dist/",
+        "shared:build": "node local-shared/build.cjs",
+        "shared:serve": "node local-shared/server.mjs",
+        "shared:test": "node --test --test-isolation=none shared-records/*.test.mjs",
+        "shared:build-common": "node local-shared/build-common.cjs"
     }
 }

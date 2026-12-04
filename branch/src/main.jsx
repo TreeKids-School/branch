@@ -1,3 +1,4 @@
+import {ClinicalSaveConflicts} from './components/ClinicalSaveConflicts';
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.jsx'
@@ -10,6 +11,6 @@ applyOfficeTheme();
 
 ReactDOM.createRoot(document.getElementById('root')).render(
     <React.StrictMode>
-        <App />
+        <ClinicalSaveConflicts/><App />
     </React.StrictMode>,
 )

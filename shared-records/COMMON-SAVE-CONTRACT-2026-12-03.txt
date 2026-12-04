@@ -1,0 +1,92 @@
+共通保存コードの確定点（ローカル検証版・2026-12-03）
+
+担当
+共通元 shared-records/clinicalRuntime.mjs は日誌側で修正する。
+書類側は共通元への編集・上書きコピーをせず、確定版を取り込み、自アプリ内の接続部分を変更する。
+今回は実データ変更・移行・デプロイ・プッシュをしていない。
+
+本文・今後の予定だけを変更する場合（既存API互換）
+await runtime.saveShared(scope, patch, expectedRevision, verify)
+scope = {officeId, childId, date:'YYYY-MM-DD'}
+patch = {body:'変更した本文'} または {futurePlan:'変更した予定'}、あるいは実際に変更した両方。
+変更していない項目を含めない。expectedRevisionは編集開始時の正本版番号。
+verifyは省略可能なasync transaction検証。書込をせず、対象や権限などの追加確認に使う。
+
+同じ操作で本文とアプリ固有状態の両方を保存する場合（今回追加）
+await runtime.saveShared(scope, patch, expectedRevision, verify, relatedOperations)
+relatedOperations = [{method:'set',ref:doc(...),data:{results:{[childId]:{staffName:'担当',isCompleted:true}}},options:{merge:true}}]
+関連操作の変更対象は事前にruntime経由で読込む。編集開始時のメタデータ基準とトランザクション内の最新値を比較する。
+正本・履歴・受付・関連状態が一つのトランザクションで成功/失敗する。
+saveShared成功後に別のsetDocで状態を保存する二段階処理へ戻さない。
+関連操作には通信本文の旧コピーや月全体のresults/contentを渡さない。
+本文を変更しない操作ではruntime.commit(operations)を使う。変更した葉の項目だけを送る。
+
+競合と通知
+版が異なる場合はclinical-conflict。関連状態の同じ項目が変わっていればclinical-metadata-conflict。
+どちらも自動で片方を採用せず、下書きと最新版を提示する。
+resolve(requestId,'draft')は提示された最新版を基準として再検証するので、その後の変更があれば再び停止する。
+表示用キャッシュは古い通知や保存完了の返事で巻き戻さない。
+baseRevisionは編集基準。record(scope).revisionは表示中の最新値なので、入力中に後者へ無条件で差し替えない。
+編集ロックなどのnative transactは、その処理内の最新読込をmetadata基準にする。共有本文の編集基準とは分離する。
+
+検証範囲
+共通48件・日誌100件の自動テスト、通常ビルド、実日誌コードにオフラインSDKを注入したローカル画面で確認。
+実日誌で本文＋完了の保存、再オープン、別画面との下書き競合、明示選択後の共有反映を確認。
+書類アプリ本体の取り込み後の結合確認と、本番Firestoreルール/インデックスでの確認は別途必要。
+
+追加のローカル確認での変更（同日・残りの経路点検）
+runtime.commit(operations, verify, expectedRevisions)の第3引数を追加。
+expectedRevisionsはMap<recordKey,編集開始時の版番号>。recordKeyはofficeId+'~'+childId+'~'+date。
+通常のmetadata保存では省略可能。本文を含む取込/復元では、明示確認した版番号を渡せる。
+その場合もoperationsには実際に変更した本文/予定の項目だけを渡す。
+日誌のsaveReportは日単位で本文・メモ・時間等を1回のcommitにまとめた。メモ側の競合でも本文だけ先に変わらない。
+受付後の返却値は、表示キャッシュの最新版ではなく、その操作が確定した本文と版番号を使う。
+予定の端末下書きは本文と同じscopeで、futurePlan/baseFuturePlan/expectedRevisionをまとめて保存・復元。
+他画面が更新済みなら古い版番号を保持し、自動保存を止めて明示比較する。
+旧保存先との調査用比較は、正本の投影をかけない読取専用経路を日誌側に設けた。通常画面や通常保存には使わない。
+共通runtimeを取り込む際は、今回追加のcommit引数を含む最新版を取り込むこと。
+
+Firestore SDK形式の修正（書類側の接続確認報告への対応）
+旧SHA256: 7f501f172ced9a5165a287afebd3fdaec29139716c53df3f7813d5fed7bd48b3
+修正SHA256: 037a2a209c0cc902a1c79fde62704b3546bb73dbb888120b279f1a7d1acc66f8
+communicationOperations/{requestId}.records[].updatedAtにserverTimestamp()を含めるとFirestoreが拒否することを再現。
+records配列へ入れる値からupdatedAtを除外した。受付時刻はトップレベルのat、正本時刻は正本のupdatedAt、履歴時刻はversionsのatに保持。
+API変更なし。取り込み対象は同じclinicalRuntime.mjs。
+実firebase/firestoreのserverTimestampを使う回帰テストを追加。
+実SDKのwriteBatch.set/updateによるローカル入力検証にも通す（commitせず、実Firestoreへの読書きなし）。
+保存ACK紛失後の再送が同じ受付記録を読み、版・履歴を二重作成しないことも確認。
+163件の自動テスト、通常ビルド、オフライン検証ビルド成功。実Firestoreルールとの結合確認は未実施。
+
+daily_reportsの明示復元修正（最新確定版）
+SHA256: 0366085c83a3685fdfe6560199eb156a8bd129d643e298c642d15428efff5100
+既存APIのcommit(operations,verify,expectedRevisions)に変更なし。
+daily_reportsのcontent.futurePlan/content.externalInfo/externalInfoも、expectedRevisionsに対象scopeがあれば明示された共有項目をpatchへ含める。
+古いrecordBasesと復元値が同文でも、プレビューで確認した版を検証し、最新正本との差分を確定する。
+プレビュー後に正本が更新されていればclinical-conflictで本文・関連metadata・履歴・タスクの書込全体を停止。
+接続側は変更した項目だけを渡すこと。版番号だけを付けて月全体/行全体を再送しないこと。
+明示版なしの従来の変更差分省略と、日付移動時に旧本文・予定をコピーしない制約は維持。
+6件の回帰テスト追加、合計169件成功。通常/オフラインビルド成功。
+実データ変更・移行・デプロイ・pushなし。書類アプリ本体での接続確認は取り込み側で実施する。
+
+書類再オープン用API（最新確定版）
+SHA256: 01e7571f751e4d56b54487bb61bb45dfd7cffcd6713a0a641523053236ccf5a8
+runtime.acceptCleanDocument(snapshot,expectedScope)を追加。
+runtime全体の基準は進めず、編集画面ごとのdocumentBaseハンドルを返す。
+必ずcommitの各operationへdocumentBaseを付ける。新しい画面だけが新しい基準を使い、古い画面は古いハンドルを保持する。
+詳しい入力形式・UID/権限/scope検証・接続例はCLEAN-DOCUMENT-API-2026-12-03.txt参照。
+173件のテスト、通常/オフラインビルド成功。
+
+連続保存・日付変更・新規作成後の基準API（最新確定版）
+SHA256: f03b8674235e5e7b937cba7d64bc3aa4ce57b5ede7b75523f764d0ccf81b579c
+advanceDocumentBase(sentBase,commitResult,expectedScope?)とacceptCreatedDocument(commitResult,ref,expectedScope)を追加。
+自分の確定した版だけから画面専用基準を作り、他者の更新を取り込まない。
+日付変更時は移動先scopeを明示。新規作成後は作成の保存結果とrefを指定する。本文の便乗コピー禁止は維持。
+詳細な引数・追加入力の扱い・接続例はCLEAN-DOCUMENT-API-2026-12-03.txt参照。
+183件のテスト、通常/オフラインビルド成功。実データ操作・デプロイ・pushなし。
+
+saveSharedの関連操作まで統一（最新確定版）
+SHA256: 34f1896db3738ad6d0e44dd0d40e8bd03cc26c131bad3967c600da925cda623f
+advanceDocumentBaseはcommit結果とsaveShared結果の両方に対応。
+saveShared第5引数のrelatedOperationsにdocumentBaseを付けた場合、そのハンドルから次の基準へ進められる。
+日付変更後の第3引数newScope、新規作成後のacceptCreatedDocumentも同版に含む。
+接続例はCLEAN-DOCUMENT-API-2026-12-03.txt。184件成功、通常/オフラインビルド成功。
