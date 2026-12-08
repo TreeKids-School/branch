@@ -170,6 +170,12 @@ function diaryStorage(f) {
     });
 }
 
+test('the retired individual mirror action cannot write or raise a false metadata conflict',async()=>{
+    const f=clinicalFixture();
+    await assert.rejects(diaryStorage(f)({action:'saveIndividualTreeComm',childId:'child',date:scope.date,data:{name:'架空児童',transportTime:'14:25'}}),{code:'clinical-legacy-write'});
+    assert.equal(f.writes.length,0);assert.equal(f.conflicts.length,0);
+});
+
 test('an attendance import containing unchanged canonical text never rewrites a body', async () => {
     const f=clinicalFixture(), base=(await f.runtime.getDoc(f.ref(reportPath))).data();
     await diaryStorage(f)({action:'saveReport',officeId:scope.officeId,date:scope.date,baseReport:base,

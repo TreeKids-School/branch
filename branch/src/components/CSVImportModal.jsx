@@ -145,7 +145,6 @@ export default function CSVImportModal({
                 const existingTable = rep?.dailyTable?.[row.matchedChild.id] || {};
                 const existingStatus = existingChild.isAbsent ? '欠席' : (existingChild.isWaitlist ? 'キャンセル待ち' : '通常');
                 const existingLoc = existingTable.pickupLocation || '';
-                const existingTime = existingTable.transportTime || '';
                 const existingNotes = existingTable.notes || '';
 
                 const diffs = [];
@@ -154,9 +153,6 @@ export default function CSVImportModal({
                 }
                 if (existingLoc !== (row.pickupLocation || '')) {
                     diffs.push(`迎場所: ${existingLoc || '未設定'} → ${row.pickupLocation || '未設定'}`);
-                }
-                if (existingTime !== (row.pickupTime || '')) {
-                    diffs.push(`時間: ${existingTime || '未設定'} → ${row.pickupTime || '未設定'}`);
                 }
                 if (existingNotes !== (row.notes || '')) {
                     diffs.push(`備考差分あり`);
@@ -174,7 +170,6 @@ export default function CSVImportModal({
                     existingInfo: {
                         status: existingStatus,
                         pickupLocation: existingLoc,
-                        pickupTime: existingTime,
                         notes: existingNotes
                     },
                     conflictDetails: diffs,
@@ -206,12 +201,14 @@ export default function CSVImportModal({
             }
 
             const rows = [];
+            const notesColumn = parseCSVLine(lines[0]).findIndex(name => name.replace(/^\uFEFF/, '').trim() === '備考');
             // Parse lines (skip first header row)
             for (let i = 1; i < lines.length; i++) {
                 const parts = parseCSVLine(lines[i]);
                 if (parts.length < 2) continue; // skip invalid rows
 
-                const [csvName, csvDate, csvOffice, csvStatus, csvPickupLocation, csvPickupTime, csvNotes] = parts;
+                const [csvName, csvDate, csvOffice, csvStatus, csvPickupLocation] = parts;
+                const csvNotes = parts[notesColumn >= 0 ? notesColumn : parts.length >= 7 ? 6 : 5];
                 if (!csvName) continue;
 
                 // Match Child from master list
@@ -247,7 +244,6 @@ export default function CSVImportModal({
                     office: matchedOffice,
                     status: csvStatus || '通常',
                     pickupLocation: csvPickupLocation || '',
-                    pickupTime: csvPickupTime || '',
                     notes: csvNotes || '',
                     enabled: !!matchedChild, // Default: matched
                     isExisting: false,
@@ -429,7 +425,6 @@ export default function CSVImportModal({
                     currentTable[child.id] = {
                         ...(currentTable[child.id] || {}),
                         pickupLocation: row.pickupLocation,
-                        transportTime: row.pickupTime,
                         notes: row.notes
                     };
                 });
@@ -453,27 +448,6 @@ export default function CSVImportModal({
                 } else {
                     await cs({ action: 'saveReport', date, data: updatedReport, officeId, baseReport: currentData || null });
 
-                    // Save individual child communications
-                    for (const child of currentChildren) {
-                        if (child.isPlaceholder) continue;
-                        const childResult = currentResults[child.id] || {};
-                        const childTable = currentTable[child.id] || {};
-
-                        const individualData = {
-                            name: child.name,
-                            pickupLocation: childTable.pickupLocation || '',
-                            endTime: childTable.endTime || '',
-                            transportTime: childTable.transportTime || '',
-                            notes: childTable.notes || ''
-                        };
-
-                        await cs({
-                            action: 'saveIndividualTreeComm',
-                            childId: child.id,
-                            date,
-                            data: individualData
-                        });
-                    }
                 }
             }
 
@@ -568,7 +542,7 @@ export default function CSVImportModal({
                             <div>
                                 <p className="text-sm font-black text-slate-700">CSVファイルをドラッグ＆ドロップ、またはクリックして選択</p>
                                 <p className="text-xs text-slate-400 font-bold mt-1.5">
-                                    列の順番: 児童名, 日付, 利用事業所, ステータス, 乗車場所, 乗車時間, 備考
+                                    列の順番: 児童名, 日付, 利用事業所, ステータス, 乗車場所, 備考。旧形式の時間列は取り込みません。
                                 </p>
                             </div>
                         </div>
@@ -697,7 +671,6 @@ export default function CSVImportModal({
                                                 <th className="p-2.5 w-28">利用事業所</th>
                                                 <th className="p-2.5 w-28">ステータス</th>
                                                 <th className="p-2.5 w-28">迎え場所</th>
-                                                <th className="p-2.5 w-20">時間</th>
                                                 <th className="p-2.5">備考・重複/定員詳細</th>
                                             </tr>
                                         </thead>
@@ -792,7 +765,6 @@ export default function CSVImportModal({
                                                             )}
                                                         </td>
                                                         <td className="p-2 font-bold">{row.pickupLocation || '---'}</td>
-                                                        <td className="p-2 font-bold">{row.pickupTime || '---'}</td>
                                                         <td className="p-2">
                                                             <div className="flex flex-col gap-0.5 max-w-sm">
                                                                 {row.notes && (

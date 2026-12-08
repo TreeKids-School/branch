@@ -129,7 +129,7 @@ export const UPDATE_TOUR_STEPS = [
         targetId: 'guide-table-section',
         badge: 'update',
         focusLabel: 'メイン業務テーブル一覧',
-        description: 'スマホやタブレットで画面を左右にスワイプするだけで、「学習」「プログラム」「時間」「ツリー通信」などの表示タブを素早く切り替えられます。'
+        description: 'スマホやタブレットで画面を左右にスワイプするだけで、「学習」「プログラム」「ツリー通信」「今後の予定」などの表示タブを素早く切り替えられます。'
     }
 ];
 

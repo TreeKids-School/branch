@@ -232,7 +232,7 @@ export default function SettingsModal({
                             </div>
                             <div className="glass-card p-6 md:p-8 rounded-[2.5rem] border border-white shadow-premium space-y-6">
                                 <p className="text-xs text-slate-500 font-bold leading-relaxed px-1">
-                                    児童の担当スタッフになった際や、ツリー通信作成時に自動挿入される定型挨拶を設定・変更できます。
+                                    ツリー通信の「挨拶テンプレ」ボタンから挿入する定型挨拶を設定・変更できます。
                                 </p>
 
                                 <div className="space-y-2">

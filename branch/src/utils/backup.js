@@ -61,7 +61,8 @@ export function mergeBackupRowsIntoReport(report, rows, now = Date.now()) {
                 results[child.id] = { ...(results[child.id] || {}), ...r.restore.r };
             }
             if (r.restore.t && typeof r.restore.t === 'object') {
-                dailyTable[child.id] = { ...(dailyTable[child.id] || {}), ...r.restore.t };
+                const tableFields = Object.fromEntries(Object.entries(r.restore.t).filter(([key]) => !['transportTime', 'endTime'].includes(key)));
+                dailyTable[child.id] = { ...(dailyTable[child.id] || {}), ...tableFields };
             }
         } else {
             // 復元用データ列が無い旧CSV: 主要項目のみ
@@ -69,8 +70,6 @@ export function mergeBackupRowsIntoReport(report, rows, now = Date.now()) {
                 results[child.id] = { ...(results[child.id] || {}), D: r.treeComm };
             }
             const patch = {
-                ...(r.transportTime ? { transportTime: r.transportTime } : {}),
-                ...(r.endTime ? { endTime: r.endTime } : {}),
                 ...(r.pickupLocation ? { pickupLocation: r.pickupLocation } : {}),
             };
             if (Object.keys(patch).length > 0) {

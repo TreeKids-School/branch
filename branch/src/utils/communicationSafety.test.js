@@ -161,6 +161,9 @@ function callback(source, globals, name, marker) {
         nodes.filter(node => /Function/.test(node.type) && node.start <= position && node.end > position).sort((a,b) => a.end-a.start-(b.end-b.start))[0];
     return runInNewContext(`(${source.slice(node.start, node.end)})`, {
         observedBodyRef: { current: globals.initialTextRef?.current || '' }, treeSavePromiseRef: { current: null }, conflictActiveRef: { current: false },
+        observedFutureRef: { current: globals.initialFutureTextRef?.current || '' }, pendingFutureRef: { current: null },
+        initialSharedRevisionRef: { current: 0 }, treeSaveInFlightRef: { current: false }, setFuturePlanNotice() {},
+        latestFutureRef: { current: globals.futurePlanContent ?? globals.initialFutureTextRef?.current ?? '' },
         ...globals
     });
 }
@@ -185,10 +188,31 @@ test('a future-only save acknowledges its own text and revision without sending 
     const save = callback(panelSource, {
         treeSaveInFlightRef: { current: false }, setTreeSaving() {}, setTreeSaveError() {}, latestTreeRef: { current: '本文' },
         initialTextRef: { current: '本文' }, pendingBodyRef: { current: null }, initialFutureTextRef: futureBase, initialSharedRevisionRef: revision,
-        child: { id: 'child' }, onSaveTree: async (_id, patch) => { writes.push(patch); return { futurePlan: '新しい予定', __revision: 4 }; }
+        child: { id: 'child' }, latestFutureRef: { current: '新しい予定' }, onSaveTree: async (_id, patch) => { writes.push(patch); return { futurePlan: '新しい予定', __revision: 4 }; }
     }, 'saveTreeDraft');
     assert.equal(await save({ futurePlan: '新しい予定' }), true);
     assert.equal('D' in writes[0], false); assert.equal(futureBase.current, '新しい予定'); assert.equal(revision.current, 4);
+});
+
+test('the actual assignment handler changes only staff metadata, with no template or draft change',async()=>{
+    const writes=[];
+    const assign=callback(appSource,{requireCurrentReport(){},dailyTable:{child:{assignedStaff:'A'}},setDailyTable(){},
+        saveDailyDataGranular:async payload=>writes.push(payload),reportBoundaryRef:{current:{isCurrent:()=>true}},reportToken:{},
+        selectedDate:'2026-12-07',selectedOffice:{id:'office'},results:{child:{D:'本文',__revision:4}},
+        greetingTemplates:{A:'Aの挨拶',B:'Bの挨拶'},
+        localStorage:{getItem:()=>assert.fail('must not access a body draft'),setItem:()=>assert.fail('must not edit a body draft')},showToast(){},
+        handleOpenChildPanel:()=>assert.fail('must not open or edit the communication')
+    },'handleAssignStaff');
+    await assign('child','B');
+    assert.equal(writes.length,1);assert.equal(writes[0].result,undefined);assert.equal(writes[0].tablePatch.assignedStaff,'B');
+});
+
+test('a staff assignment finishing after a date switch cannot insert into the new screen',async()=>{
+    const assign=callback(appSource,{requireCurrentReport(){},dailyTable:{},setDailyTable(){},saveDailyDataGranular:async()=>{},
+        reportBoundaryRef:{current:{isCurrent:()=>false}},reportToken:{},
+        localStorage:{setItem:()=>assert.fail('must not write a new-screen draft')},handleOpenChildPanel:()=>assert.fail('must not open a new-screen editor')
+    },'handleAssignStaff');
+    await assign('child','B');
 });
 
 test('the actual daily backup exports canonical body and future plan without a save request', async () => {
@@ -232,9 +256,7 @@ test('actual global/program save never sends communication bodies or chat arrays
     const report = writes.find(write => write.action === 'saveReport');
     assert.equal('results' in report.data, false);
     assert.equal('messages' in report.data, false);
-    const shared = writes.find(write => write.action === 'saveIndividualTreeComm');
-    assert.equal('tree_comm_text' in shared.data, false);
-    assert.equal('future_plan' in shared.data, false);
+    assert.equal(writes.some(write => write.action === 'saveIndividualTreeComm'), false);
 });
 
 test('actual transport and chat-only saves cannot write D or create fake body history', async () => {
@@ -249,6 +271,7 @@ test('actual transport and chat-only saves cannot write D or create fake body hi
         }, 'saveDailyDataGranular');
         await save({ childId: 'child', ...change });
         assert.equal(writes.some(write => write.action === 'saveChildResultPatch'), false);
+        assert.equal(writes.some(write => write.action === 'saveIndividualTreeComm'), false);
         for (const write of writes.filter(write => write.action === 'saveIndividualTreeComm')) {
             assert.equal('tree_comm_text' in write.data, false);
             assert.equal('future_plan' in write.data, false);
@@ -391,11 +414,14 @@ test('an idle editor follows the updated saved body without declaring a draft co
 });
 
 function closeFixture(overrides = {}) {
-    const f = { closed: 0, saves: [] };
+    const f = { closed: 0, saves: [], warnings: 0, drafts: 0 };
     f.globals = { closePendingRef: { current: false }, setCloseRequested() {}, treeSavePromiseRef: { current: null },
         child: { id: 'child' }, conflictActiveRef: { current: false }, hydratedDraftScope: 'scope', draftScope: 'scope',
         futurePlanContent: 'plan', initialFutureTextRef: { current: 'plan' }, latestTreeRef: { current: 'body' }, initialTextRef: { current: 'body' },
+        latestFutureRef: { current: 'plan' }, persistLocalDraft: () => { f.drafts++; return true; },
+        window: { confirm: () => { f.warnings++; return true; } },
         saveTreeDraft: async patch => { f.saves.push(patch); return true; }, onClose: () => { f.closed++; }, ...overrides };
+    f.globals.hasUnsavedChangesNow=()=>f.globals.latestTreeRef.current!==f.globals.initialTextRef.current||f.globals.latestFutureRef.current!==f.globals.initialFutureTextRef.current;
     f.close = callback(panelSource, f.globals, 'handleClose');
     return f;
 }
@@ -405,9 +431,10 @@ test('closing an unchanged memo/tree panel needs no cloud request', async () => 
     await f.close();
     assert.equal(f.closed, 1);
     assert.equal(f.saves.length, 0);
+    assert.equal(f.warnings, 0);
 });
 
-test('close waits for an in-flight save and then flushes new typing once, without resaving the unchanged plan', async () => {
+test('close waits for a requested save and warns about additional typing without sending it', async () => {
     let finish;
     const f = closeFixture({ treeSavePromiseRef: { current: new Promise(resolve => { finish = resolve; }) }, latestTreeRef: { current: 'new typing' } });
     const closing = f.close();
@@ -417,16 +444,89 @@ test('close waits for an in-flight save and then flushes new typing once, withou
     finish();
     await closing;
     assert.equal(f.closed, 1);
-    assert.equal(f.saves.length, 1);
-    assert.deepEqual(Object.keys(f.saves[0]), []);
+    assert.equal(f.saves.length, 0);
+    assert.equal(f.warnings, 1);
+    assert.equal(f.drafts, 1);
 });
 
-test('a failed save keeps the panel open and close can be retried', async () => {
-    let attempts = 0;
-    const f = closeFixture({ latestTreeRef: { current: 'unsaved' }, saveTreeDraft: async () => ++attempts > 1 });
+test('cancelling the unsaved-close warning keeps the panel open; accepting closes with its draft retained', async () => {
+    let choice=false;
+    const f = closeFixture({ latestTreeRef: { current: 'unsaved' }, window:{confirm:()=>choice} });
     await f.close();
     assert.equal(f.closed, 0);
     assert.equal(f.globals.closePendingRef.current, false);
-    await f.close();
+    choice=true;await f.close();
     assert.equal(f.closed, 1);
+    assert.equal(f.saves.length,0);assert.equal(f.drafts,2);
+});
+
+test('a future-plan-only draft warns on close and a draft storage failure prevents closing',async()=>{
+    const f=closeFixture({latestFutureRef:{current:'unsaved future'}});
+    await f.close();assert.equal(f.warnings,1);assert.equal(f.saves.length,0);
+    const failed=closeFixture({persistLocalDraft:()=>false});await failed.close();assert.equal(failed.closed,0);
+});
+
+test('no effect can autosave communication text or plans; only explicit handlers invoke saving',()=>{
+    const effects=parsedPanel.filter(node=>node.type==='CallExpression'&&node.callee.name==='useEffect');
+    for(const effect of effects){const code=panelSource.slice(effect.arguments[0].start,effect.arguments[0].end);assert.doesNotMatch(code,/\b(?:saveTreeDraft|onSaveTree|saveTreeForReport)\s*\(/);}
+});
+
+test('manual save sends the changed plan and close occurs only after successful confirmation',async()=>{
+    const writes=[],closed=[];
+    let success=false;
+    const save=callback(panelSource,{hasConflict:false,treeSaveInFlightRef:{current:false},hydratedDraftScope:'scope',draftScope:'scope',
+        latestFutureRef:{current:'edited'},initialFutureTextRef:{current:'base'},
+        saveTreeDraft:async patch=>{writes.push(patch);return success;},setFuturePlanNotice(){},hasUnsavedChangesNow:()=>false,onClose:()=>closed.push(true)
+    },'handleManualSave');
+    await save(true);assert.equal(closed.length,0);
+    success=true;await save(true);assert.equal(closed.length,1);assert.equal(writes[0].futurePlan,'edited');
+});
+
+test('a plan acknowledgement preserves typing back to the old base during a pending save',()=>{
+    const pending={current:'submitted plan'},base={current:'base plan'};
+    const sync=callback(panelSource,{child:{id:'child'},result:{D:'body',futurePlan:'submitted plan'},draftScope:'scope',prevDraftScope:'scope',setPrevDraftScope(){},
+        observedBodyRef:{current:'body'},initialTextRef:{current:'body'},treeContent:'body',
+        initialFutureTextRef:base,observedFutureRef:{current:'base plan'},pendingFutureRef:pending,futurePlanContent:'base plan',treeSaveInFlightRef:{current:true},
+        setFuturePlanContent:()=>assert.fail('own acknowledgement must not replace current input')
+    },null,'Never choose either text automatically');
+    sync();assert.equal(base.current,'submitted plan');assert.equal(pending.current,null);
+});
+
+test('an unchanged old plan prop or older revision cannot restore text after a confirmed save',()=>{
+    for(const revision of [2,3]){
+        const sync=callback(panelSource,{child:{id:'child'},result:{D:'body',futurePlan:'old plan',__revision:revision},draftScope:'scope',prevDraftScope:'scope',setPrevDraftScope(){},
+            observedBodyRef:{current:'body'},initialTextRef:{current:'body'},treeContent:'body',
+            initialFutureTextRef:{current:'saved plan'},initialSharedRevisionRef:{current:3},observedFutureRef:{current:'old plan'},futurePlanContent:'saved plan',
+            setFuturePlanContent:()=>assert.fail('old props must not roll back an acknowledged save')
+        },null,'Never choose either text automatically');sync();
+    }
+});
+
+test('an intentional empty body is retained locally before closing',()=>{
+    let stored;
+    const persist=callback(panelSource,{child:{id:'child'},hydratedDraftScope:'scope',draftScope:'scope',latestTreeRef:{current:''},latestFutureRef:{current:''},
+        initialTextRef:{current:'saved body'},initialFutureTextRef:{current:''},initialSharedRevisionRef:{current:3},
+        chatDraftRef:{current:{text:'',tags:[]}},hasUnsavedChangesNow:()=>true,getDraftKey:()=> 'draft-key',
+        localStorage:{setItem:(_key,value)=>{stored=JSON.parse(value);}},setTreeSaveError:()=>assert.fail('must retain draft')
+    },'persistLocalDraft');
+    assert.equal(persist(),true);assert.equal(stored.D,'');assert.equal(stored.baseD,'saved body');assert.equal(stored.expectedRevision,3);
+});
+
+test('manual saving preserves future-plan typing added while the save was pending',async()=>{
+    let finish;const future={current:'submitted'},baseline={current:'base'};
+    const save=callback(panelSource,{treeSaveInFlightRef:{current:false},setTreeSaving(){},setTreeSaveError(){},child:{id:'child'},
+        latestTreeRef:{current:'body'},initialTextRef:{current:'body'},latestFutureRef:future,initialFutureTextRef:baseline,
+        onSaveTree:()=>new Promise(resolve=>{finish=resolve;})
+    },'saveTreeDraft');
+    const pending=save({futurePlan:'submitted'});future.current='submitted plus typing';finish({futurePlan:'submitted',__revision:3});
+    assert.equal(await pending,false,'save-and-close must stay open when more typing exists');
+    assert.equal(future.current,'submitted plus typing');assert.equal(baseline.current,'submitted');
+});
+
+test('an unrelated newer notification cannot rebase an acknowledged local plan that differs from it',()=>{
+    const revision={current:3};
+    const sync=callback(panelSource,{hasConflict:false,treeSaving:false,latestTreeRef:{current:'body'},initialTextRef:{current:'body'},
+        futurePlanContent:'my plan',initialFutureTextRef:{current:'my plan'},result:{D:'body',futurePlan:'remote plan',__revision:4},initialSharedRevisionRef:revision
+    },null,'if(!hasConflict&&!treeSaving');
+    sync();assert.equal(revision.current,3);
 });

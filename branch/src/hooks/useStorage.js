@@ -257,18 +257,7 @@ export const callStorage = async (payload, setConnectionStatus, setLastError) =>
                 return newIndex;
             }
             case 'saveIndividualTreeComm': {
-                const { childId, date, data } = payload;
-                if (!childId || !date) throw new Error('childId and date are required for individual save');
-                if ('tree_comm_text' in data || 'future_plan' in data) throw Object.assign(
-                    new Error('通信本文と今後の予定は、確認付きの専用保存から更新してください。'), { code: 'communication-base-required' });
-                // Path: children/{childId}/app_categories/書類管理/tree_communications/{date}
-                const docRef = doc(firestore, 'children', childId, 'app_categories', '書類管理', 'tree_communications', date);
-                await setDoc(docRef, {
-                    ...data,
-                    updatedAt: new Date().toISOString()
-                }, { merge: true });
-                setConnectionStatus?.('online'); setLastError?.(null);
-                return { status: 'OK' };
+                throw Object.assign(new Error('旧共有先への再送は廃止しました。正本と変更項目だけを保存してください。'), { code: 'clinical-legacy-write' });
             }
             case 'saveChildResultPatch': {
                 const reportId = payload.officeId ? `${payload.officeId}_${date}` : date;

@@ -40,7 +40,7 @@ export function draftStorageKey(date, officeId, childId) {
 }
 
 export function treeDraftConflicts(draft, storedText) {
-    if (!draft?.D?.trim() || draft.D === storedText) return false;
+    if (typeof draft?.D !== 'string' || draft.D === storedText) return false;
     // Unversioned drafts have no trustworthy baseline and need explicit review.
     return draft.baseD === undefined || draft.baseD !== storedText;
 }

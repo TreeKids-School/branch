@@ -84,8 +84,6 @@ export default function BackupImportModal({
                          study: col(r, '学習'),
                          program: col(r, 'プログラム'),
                          treeComm: col(r, 'ツリー通信'),
-                         transportTime: col(r, '送迎時間'),
-                         endTime: col(r, '終了時間'),
                          pickupLocation: col(r, '迎え場所'),
                          enabled: true,
                      });

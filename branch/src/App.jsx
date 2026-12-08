@@ -42,7 +42,7 @@ import { toCSV } from './utils/csv';
 import { applyOfficeTheme } from './utils/themeUtils';
 import { createEditLockStore, foreignLock, lockErrorMessage } from './utils/editLocks';
 import { localDateString, reportScopeKey, createReportBoundary, assertReportWritable, appendConfirmedMessage } from './utils/reportScope';
-import { changedResultFields, metadataOnlyReport, sharedTablePatch } from './utils/communicationSafety';
+import { changedResultFields, metadataOnlyReport } from './utils/communicationSafety';
 
 const editLocks = createEditLockStore({
     transact: callback => runTransaction(firestore, callback),
@@ -229,7 +229,7 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
     const [slideDirection, setSlideDirection] = useState(null);
     const [animationKey, setAnimationKey] = useState(0);
     const [dateAnimKey, setDateAnimKey] = useState(0);
-    const [activeTableTab, setActiveTableTab] = useState('learning'); // 'learning' or 'transport'
+    const [activeTableTab, setActiveTableTab] = useState('learning'); // learning/program/copy/futurePlan/remarks
     const [selectedChildIdsForCopy, setSelectedChildIdsForCopy] = useState([]);
     const [isCopySelectionMode, setIsCopySelectionMode] = useState(false);
     const [activeLocks, setActiveLocks] = useState({});
@@ -416,7 +416,7 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
 
         // 横方向のスワイプ判定（縦方向の移動より横方向が大きく、かつしきい値が40px以上）
         if (Math.abs(diffX) > Math.abs(diffY) && Math.abs(diffX) > 40) {
-            const tabs = ['learning', 'program', 'transport', 'copy', 'futurePlan', 'remarks'];
+            const tabs = ['learning', 'program', 'copy', 'futurePlan', 'remarks'];
             const currentIndex = tabs.indexOf(activeTableTab);
 
             if (diffX < 0) {
@@ -1219,27 +1219,7 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
             // 1. Save traditional daily bulk report
             promises.push(cs({ action: 'saveReport', date, data: dailyData, officeId: selectedOffice?.id }));
 
-            // 2. Save individual child communications for cross-app synchronization
-            for (const child of ch) {
-                if (child.isPlaceholder) continue;
 
-                const childTable = (table || dailyTable)[child.id] || {};
-
-                const individualData = {
-                    name: child.name,
-                    pickupLocation: childTable.pickupLocation || '',
-                    endTime: childTable.endTime || '',
-                    transportTime: childTable.transportTime || '',
-                    notes: getRemarksText(child.id)
-                };
-
-                promises.push(cs({
-                    action: 'saveIndividualTreeComm',
-                    childId: child.id,
-                    date: date,
-                    data: individualData
-                }));
-            }
 
             await Promise.all(promises);
         })();
@@ -1432,19 +1412,7 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
             }));
 
             const childObj = children.find(c => c.id === childId);
-            if (childObj && !childObj.isPlaceholder && tableRow !== undefined) {
-                const individualData = {
-                    name: childObj.name,
-                    ...sharedTablePatch(tableRow)
-                };
 
-                promises.push(cs({
-                    action: 'saveIndividualTreeComm',
-                    childId,
-                    date: selectedDate,
-                    data: individualData
-                }));
-            }
 
             await Promise.all(promises);
             if (newLogs.length && reportBoundaryRef.current.isCurrent(reportToken)) setChangeLogs(prev => [...newLogs, ...prev]);
@@ -1535,21 +1503,7 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
             setChangeLogs(prev => [restoreLog, ...prev]);
             await cs({ action: 'saveChangeLogs', date: selectedDate, officeId: selectedOffice?.id, logs: [restoreLog] });
             
-            if (childObj && !childObj.isPlaceholder && log.type === 'tableRow') {
-                const childTable = updatePayload.tableRow || {};
-                
-                const individualData = {
-                    name: childObj.name,
-                    ...sharedTablePatch(childTable)
-                };
-                
-                await cs({
-                    action: 'saveIndividualTreeComm',
-                    childId,
-                    date: selectedDate,
-                    data: individualData
-                });
-            }
+
             
             showToast('データを復元しました。');
         } catch (error) {
@@ -1850,12 +1804,12 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
     };
 
     const handleAssignStaff = async (childId, staffName) => {
+        requireCurrentReport();
         const childRow = { ...(dailyTable[childId] || {}), assignedStaff: staffName };
         const newTable = { ...dailyTable, [childId]: childRow };
         setDailyTable(newTable);
         await saveDailyDataGranular({ childId, tableRow: childRow, tablePatch: { assignedStaff: staffName } });
 
-        // Changing an assigned staff member must not edit the communication body.
     };
 
     const removeChild = async (id) => {
@@ -3195,13 +3149,7 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
                                 >
                                     プログラム
                                 </button>
-                                <button
-                                    data-tab-btn="transport"
-                                    onClick={() => setActiveTableTab('transport')}
-                                    className={`px-2.5 py-1.5 rounded-full text-[10px] font-black transition-all flex-shrink-0 whitespace-nowrap ${activeTableTab === 'transport' ? 'bg-wood-500 text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'}`}
-                                >
-                                    時間
-                                </button>
+
                                 <button
                                     data-tab-btn="copy"
                                     onClick={() => setActiveTableTab('copy')}
@@ -3235,12 +3183,12 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
                             <table className="w-full border-collapse table-fixed">
                                 <thead>
                                     <tr className="bg-slate-50/50 border-b border-slate-100">
-                                        <th className="sticky left-0 z-30 bg-slate-50 border-r border-slate-100 w-[30%] lg:w-[10%] min-w-[110px] p-2 md:p-4 text-[10px] md:text-[12px] font-black text-slate-400 uppercase tracking-[0.2em] text-left relative animate-all">
+                                        <th className="sticky left-0 z-30 bg-slate-50 border-r border-slate-100 w-[30%] lg:w-[15%] min-w-[110px] p-2 md:p-4 text-[10px] md:text-[12px] font-black text-slate-400 uppercase tracking-[0.2em] text-left relative animate-all">
                                             <span>児童氏名</span>
                                         </th>
 
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[14%] min-w-[120px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'learning' ? 'table-cell' : 'hidden'} lg:table-cell`}>学習</th>
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[14%] min-w-[120px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'program' ? 'table-cell' : 'hidden'} lg:table-cell`}>
+                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[17%] min-w-[120px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'learning' ? 'table-cell' : 'hidden'} lg:table-cell`}>学習</th>
+                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[17%] min-w-[120px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'program' ? 'table-cell' : 'hidden'} lg:table-cell`}>
                                             <div className="flex flex-col items-center gap-0.5">
                                                 <span>プログラム</span>
                                                 {globalLog.programs && globalLog.programs.some(p => p.staff) && (
@@ -3250,10 +3198,10 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
                                                 )}
                                             </div>
                                         </th>
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[23%] lg:w-[6%] min-w-[60px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'transport' ? 'table-cell' : 'hidden'} lg:table-cell`}>送迎</th>
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[23%] lg:w-[6%] min-w-[60px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'transport' ? 'table-cell' : 'hidden'} lg:table-cell`}>終了</th>
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[24%] lg:w-[8%] min-w-[75px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'transport' ? 'table-cell' : 'hidden'} lg:table-cell`}>迎え場所</th>
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[14%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'copy' ? 'table-cell' : 'hidden'} lg:table-cell`}>
+
+
+
+                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[17%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'copy' ? 'table-cell' : 'hidden'} lg:table-cell`}>
                                             <div className="flex flex-col items-center gap-1.5 py-1">
                                                 <span>ツリー通信コピー</span>
                                                 <div className="flex items-center justify-center gap-1.5 flex-wrap">
@@ -3275,11 +3223,11 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
                                                 </div>
                                             </div>
                                         </th>
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[14%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'futurePlan' ? 'table-cell' : 'hidden'} lg:table-cell`}>今後の予定
+                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[17%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'futurePlan' ? 'table-cell' : 'hidden'} lg:table-cell`}>今後の予定
                                             {taskData?.loading && <span className="block font-normal mt-1">担当を取得中…</span>}
                                             {taskData?.error && <button className="block mx-auto text-red-600 mt-1 underline" onClick={() => loadStaffTasks(true)} title={taskData.error}>担当を取得できませんでした・再読込</button>}
                                         </th>
-                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[14%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'remarks' ? 'table-cell' : 'hidden'} lg:table-cell`}>備考</th>
+                                        <th className={`p-2 text-[10px] font-black text-slate-400 w-[70%] lg:w-[17%] min-w-[200px] border-r border-slate-100 bg-slate-50/10 text-center ${activeTableTab === 'remarks' ? 'table-cell' : 'hidden'} lg:table-cell`}>備考</th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -3400,41 +3348,9 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
                                                         <div className={`tracking-tight whitespace-pre-wrap break-all ${isLocked ? 'text-slate-400' : 'text-wood-600'}`}>{getProgramText(child.id)}</div>
                                                     )}
                                                 </td>
-                                                <td className={`p-1 border-r border-slate-100 align-middle ${isLocked ? 'bg-slate-100/40' : ''} ${activeTableTab === 'transport' ? 'table-cell' : 'hidden'} lg:table-cell`}>
-                                                    {!isPlaceholder && (
-                                                        <input 
-                                                            type="time" 
-                                                            step="300"
-                                                            value={row.transportTime || ''} 
-                                                            onChange={e => updateDailyTable(child.id, { transportTime: e.target.value })} 
-                                                            disabled={isLocked}
-                                                            className={`w-full px-1 py-1.5 bg-transparent text-[11px] font-bold outline-none transition-all text-center ${isLocked ? 'text-slate-400 cursor-not-allowed' : 'text-slate-700'}`} 
-                                                        />
-                                                    )}
-                                                </td>
-                                                <td className={`p-1 border-r border-slate-100 align-middle ${isLocked ? 'bg-slate-100/40' : ''} ${activeTableTab === 'transport' ? 'table-cell' : 'hidden'} lg:table-cell`}>
-                                                    {!isPlaceholder && (
-                                                        <input 
-                                                            type="time" 
-                                                            step="300"
-                                                            value={row.endTime || ''} 
-                                                            onChange={e => updateDailyTable(child.id, { endTime: e.target.value })} 
-                                                            disabled={isLocked}
-                                                            className={`w-full px-1 py-1.5 bg-transparent text-[11px] font-bold outline-none transition-all text-center ${isLocked ? 'text-slate-400 cursor-not-allowed' : 'text-slate-700'}`} 
-                                                        />
-                                                    )}
-                                                </td>
-                                                <td className={`p-1 border-r border-slate-100 align-middle ${isLocked ? 'bg-slate-100/40' : ''} ${activeTableTab === 'transport' ? 'table-cell' : 'hidden'} lg:table-cell`}>
-                                                    {!isPlaceholder && (
-                                                <input 
-                                                            value={row.pickupLocation || ''} 
-                                                            onChange={e => updateDailyTable(child.id, { pickupLocation: e.target.value })} 
-                                                            placeholder="場所" 
-                                                            disabled={isLocked}
-                                                            className={`w-full px-1 py-1.5 bg-transparent text-[11px] font-bold outline-none transition-all ${isLocked ? 'text-slate-400 cursor-not-allowed' : 'text-slate-700'}`} 
-                                                        />
-                                                    )}
-                                                </td>
+
+
+
                                                 <td className={`p-2 border-r border-slate-100/50 align-top ${isLocked ? 'bg-slate-100/40' : ''} ${activeTableTab === 'copy' ? 'table-cell' : 'hidden'} lg:table-cell`}>
                                                     {!isPlaceholder && (
                                                         <div className="flex flex-col gap-2">
@@ -3908,10 +3824,11 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
                                                 <button
                                                     key={staff.id}
                                                     type="button"
-                                                    onClick={() => {
-                                                        handleAssignStaff(statusMenuChild.child.id, staff.name);
-                                                        showToast(`${statusMenuChild.child.lastName || statusMenuChild.child.name}の担当を【${staff.name}】に設定しました`);
+                                                    onClick={async () => {
+                                                        const childId = statusMenuChild.child.id;
                                                         setStatusMenuChild(null);
+                                                        try { await handleAssignStaff(childId, staff.name); showToast(`担当を【${staff.name}】に設定しました。`); }
+                                                        catch (error) { showToast(error.message || '担当設定に失敗しました。'); }
                                                     }}
                                                     className={`flex items-center gap-1.5 p-2 rounded-xl text-xs font-bold transition-all border text-left cursor-pointer active:scale-95 ${
                                                         isAssigned

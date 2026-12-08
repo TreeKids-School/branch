@@ -138,6 +138,8 @@ test('an old draft cannot silently overwrite an existing destination newsletter'
     assert.equal(treeDraftConflicts({ D: '古い下書き', baseD: '旧バージョン' }, '新しい既存本文'), true);
     assert.equal(treeDraftConflicts({ D: '編集中', baseD: '元の本文' }, '元の本文'), false);
     assert.equal(treeDraftConflicts({ D: '同じ本文' }, '同じ本文'), false);
+    assert.equal(treeDraftConflicts({ D: '', baseD: '元の本文' }, '元の本文'), false);
+    assert.equal(treeDraftConflicts({ D: '', baseD: '元の本文' }, '別画面の新しい本文'), true);
 });
 
 test('today uses device-local calendar dates, including before 09:00', () => {
