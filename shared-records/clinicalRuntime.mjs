@@ -26,13 +26,19 @@ function leafEntries(data,prefix=''){
 const getPath=(data,path)=>path.split('.').reduce((value,key)=>value?.[key],data);
 export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,onConflict=()=>{},onSaved=()=>{}}){
   const bases=new Map(),recordBases=new Map(),records=new Map(),months=new Map(),inflight=new Map();
-  const conflicts=new Map();
+  const conflicts=new Map(), observedBases=new Map();
   const cleanSnapshots=new WeakMap(),documentBases=new WeakMap(),committedDocuments=new WeakMap();
   let account='',nextId=0,selectedOffice='';
-  const uid=()=>{const current=auth.currentUser?.uid||'';if(current!==account){bases.clear();recordBases.clear();records.clear();months.clear();inflight.clear();conflicts.clear();account=current;}if(!current)throw err('clinical-auth','ログインを確認してください。');return current;};
+  const uid=()=>{const current=auth.currentUser?.uid||'';if(current!==account){bases.clear();recordBases.clear();records.clear();months.clear();inflight.clear();conflicts.clear();observedBases.clear();account=current;}if(!current)throw err('clinical-auth','ログインを確認してください。');return current;};
   const refFor=scope=>sdk.doc(db,'communicationRecords',recordKey(scope));
   const capture=(ref,data)=>{uid();if(!bases.has(ref.path))bases.set(ref.path,{data:copyPlain(data)||null,revision:data?._clinicalRevision||0});};
-  function acceptRecord(value){if(!value)return;const key=recordKey(value.scope);if(!Number.isSafeInteger(value.revision)||value.revision<1||value.officeId!==value.scope.officeId||value.childId!==value.scope.childId||value.date!==value.scope.date||value.month!==value.scope.date.slice(0,7))throw err('clinical-response','正本の対象・版番号が不正です。');if((records.get(key)?.revision||0)>value.revision)return;records.set(key,value);if(!recordBases.has(key))recordBases.set(key,value);}
+  function rememberBase(record){
+    const key=recordKey(record.scope)+'@'+record.revision;
+    if(observedBases.has(key))return;
+    observedBases.set(key,copyPlain(record.fields));
+    if(observedBases.size>4096)observedBases.delete(observedBases.keys().next().value);
+  }
+  function acceptRecord(value){if(!value)return;const key=recordKey(value.scope);if(!Number.isSafeInteger(value.revision)||value.revision<1||value.officeId!==value.scope.officeId||value.childId!==value.scope.childId||value.date!==value.scope.date||value.month!==value.scope.date.slice(0,7))throw err('clinical-response','正本の対象・版番号が不正です。');rememberBase(value);if((records.get(key)?.revision||0)>value.revision)return;records.set(key,value);if(!recordBases.has(key))recordBases.set(key,value);}
   async function loadMonth(officeId,month,force=false){
     const actor=uid(),key=actor+':'+officeId+':'+month;
     if(!force&&months.has(key)&&Date.now()-months.get(key)<30_000)return;
@@ -135,6 +141,15 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
     return [...[scope.date,scope.officeId+'_'+scope.date].flatMap(id=>[sdk.doc(db,'reports',id),sdk.doc(db,'children',scope.childId,'app_categories','書類管理','tree_communications',id)]),
       ...snapshot.docs.filter(item=>dateValue(item.data().date)===scope.date).map(item=>item.ref)];
   }
+  function legacyFields(path,value,scope){
+    const collection=path.split('/').at(-2);
+    return collection==='daily_reports'?{body:text(value.content?.externalInfo||value.externalInfo),futurePlan:text(value.content?.futurePlan)}:
+      collection==='reports'?{body:text(value.results?.[scope.childId]?.D),futurePlan:text(value.results?.[scope.childId]?.futurePlan??value.results?.[scope.childId]?.future_plan)}:
+      {body:text(value.tree_comm_text),futurePlan:text(value.future_plan??value.futurePlan)};
+  }
+  function eligibleLegacy(value,scope,key){
+    return !!value&&(!value.officeId||value.officeId===scope.officeId)&&(!value._sharedScope||recordKey(value._sharedScope)===key);
+  }
   const remembered=new Map();
   const draftKey=request=>{const scope=request.edits.find(edit=>edit.scope)?.scope;return 'clinical-pending-v1:'+request.actor+':'+app+':'+(scope?recordKey(scope):'metadata')+':'+request.id;};
   const intent=request=>stable({actor:request.actor,app:request.app,bootstrap:request.bootstrap,edits:request.edits.map(edit=>({...edit,ref:edit.ref?.path}))});
@@ -148,7 +163,7 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
     if(!error.details.scope)error.details.scope=request.edits.find(edit=>edit.scope)?.scope;
     conflicts.set(request.id,{error,request,verify});onConflict({id:request.id,code:error.code,message:error.message,details:error.details});
   }
-  function makeRequest(operations,expects,transactionBases){
+  function makeRequest(operations,expects,transactionBases,fieldBases){
     const actor=uid(),id=globalThis.crypto?.randomUUID?.()||'clinical_'+Date.now()+'_'+(++nextId);
     const edits=[];
     for(const operation of operations){
@@ -202,7 +217,7 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
           }else if(!equal(getPath(source,path),value))own[path]=value;
         }
         if(method==='delete'||Object.keys(own).length||Object.keys(patch).length)edits.push({ref,method:method==='delete'?'delete':'clinicalRow',data:own,scope,oldScope,patch,
-          expected:base?.data?{revision:base.revision,data:base.data}:null,expectedRevision:expects?.get(recordKey(scope))??recordBases.get(recordKey(scope))?.revision??0});
+          expected:base?.data?{revision:base.revision,data:base.data}:null,...(fieldBases?.has(recordKey(scope))?{baseFields:fieldBases.get(recordKey(scope))}:{}),expectedRevision:expects?.get(recordKey(scope))??recordBases.get(recordKey(scope))?.revision??0});
         continue;
       }
       // Old mirrors must not be a second save window. Only explicitly changed
@@ -226,6 +241,8 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
   async function execute(request,verify=async()=>{}){
     const executionOwner=auth.currentUser;
     if(request.edits.length)rememberDraft(request);
+    const submitted=request;
+    const submittedDraft=storage?.getItem(draftKey(submitted));
     try{
       const result=await sdk.runTransaction(db,async tx=>{
         if(uid()!==request.actor)throw err('clinical-auth','アカウントが変わりました。');
@@ -237,7 +254,7 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
         }
         rememberDraft(request);
         const scopeMap=new Map();
-        for(const edit of request.edits)if(edit.scope){const key=recordKey(edit.scope);if(!scopeMap.has(key))scopeMap.set(key,{scope:edit.scope,patch:{},expectedRevision:edit.expectedRevision});const entry=scopeMap.get(key);Object.assign(entry.patch,edit.patch);}
+        for(const edit of request.edits)if(edit.scope){const key=recordKey(edit.scope);if(!scopeMap.has(key))scopeMap.set(key,{scope:edit.scope,patch:{},expectedRevision:edit.expectedRevision});const entry=scopeMap.get(key);if(Object.keys(edit.patch||{}).length){if(Object.keys(entry.patch).length&&entry.expectedRevision!==edit.expectedRevision)throw err('clinical-base','保存する欄の編集開始時点が一致しません。再読込してください。');entry.expectedRevision=edit.expectedRevision;for(const field of Object.keys(edit.patch))if(typeof edit.baseFields?.[field]==='string')(entry.baseFields??={})[field]=edit.baseFields[field];Object.assign(entry.patch,edit.patch);}}
         const legacy=new Map();
         if(verifyDocument)for(const entry of new Map([...scopeMap.values()].map(value=>[value.scope.officeId+'~'+value.scope.childId,value])).values())await verifyDocument(tx,entry.scope);
         if(!scopeMap.size&&!request.edits.some(edit=>edit.method==='updateLeaves'||edit.ref?.parent.id==='monthly_staff_assignments')){for(const edit of request.edits){if(edit.method==='delete')tx.delete(edit.ref);else if(edit.method==='rawUpdate')tx.update(edit.ref,edit.data,...edit.args);else tx[edit.method](edit.ref,edit.data,...(edit.options?[edit.options]:[]));}return [];}
@@ -250,33 +267,78 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
         const receiptRef=sdk.doc(db,'communicationOperations',request.id),receipt=await tx.get(receiptRef);
         const encoded=new TextEncoder().encode(stable({actor:request.actor,app:request.app,bootstrap:request.bootstrap,edits:request.edits.map(edit=>({...edit,ref:edit.ref?.path}))}));
         const signature=[...new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',encoded))].map(value=>value.toString(16).padStart(2,'0')).join('');
-        if(receipt.exists()){if(receipt.data().signature!==signature)throw err('clinical-request','同じ受付番号を別の内容には使えません。');return (receipt.data().records||[]).map(value=>({...value,fields:{body:'',futurePlan:'',...recordBases.get(recordKey(value.scope))?.fields,...value.fields}}));}
+        if(receipt.exists()){
+          if(receipt.data().signature!==signature)throw err('clinical-request','同じ受付番号を別の内容には使えません。');
+          const result=[];
+          for(const value of receipt.data().records||[]){
+            const key=recordKey(value.scope),snapshot=await tx.get(refFor(value.scope)),canonical=snapshot.data();
+            const oldFields=observedBases.get(key+'@'+value.revision);
+            // Do not fill a missing field from an unrelated revision on replay.
+            if(canonical?.revision===value.revision)result.push(canonical);
+            else if(oldFields)result.push({...value,fields:{...oldFields,...value.fields}});
+          }
+          return result;
+        }
         const reads=new Map();
         const read=async ref=>{if(!reads.has(ref.path))reads.set(ref.path,await tx.get(ref));return reads.get(ref.path);};
-        const updated=[];
+        const updated=[], observed=[];
         for(const [key,entry]of scopeMap){
           const snapshot=await read(refFor(entry.scope)),current=snapshot.exists()?snapshot.data():null;
           if(current&&recordKey(current.scope)!==key)throw err('clinical-scope','正本の保存先が一致しません。');
           if(Object.keys(entry.patch).length){
-            if((current?.revision||0)!==entry.expectedRevision)throw err('clinical-conflict','最新版と下書きを確認してください。',{scope:entry.scope,latest:current,draft:entry.patch,expectedRevision:entry.expectedRevision});
-            if(!current&&legacy.has(key)&&!request.bootstrap?.[key]){
+            const revision=current?.revision||0;
+            const conflict=()=>err('clinical-conflict','最新版と下書きを確認してください。',{scope:entry.scope,latest:current,draft:entry.patch,expectedRevision:entry.expectedRevision});
+            if(!current&&revision!==entry.expectedRevision)throw conflict();
+            if(current){
+              // The editor's field baseline can be older than its last receipt.
+              // For another revision, do not guess if no exact base was observed.
+              const before=observedBases.get(key+'@'+entry.expectedRevision);
+              if(Object.entries(entry.patch).some(([field,value])=>{
+                if(equal(current.fields?.[field],value))return false;
+                if(revision!==entry.expectedRevision&&!before)return true;
+                const editorBase=entry.baseFields?.[field];
+                return editorBase!==undefined?!equal(current.fields?.[field],editorBase):
+                  revision!==entry.expectedRevision&&!equal(current.fields?.[field],before[field]);
+              }))throw conflict();
+            }
+            let carry={};
+            if(!current&&legacy.has(key)){
               const candidates=[];
               for(const ref of legacy.get(key)){
-                const snap=await read(ref);if(!snap.exists())continue;const value=snap.data();
-                if(value.officeId&&value.officeId!==entry.scope.officeId)continue;
-                if(value._sharedScope&&recordKey(value._sharedScope)!==key)continue;
-                const fields=ref.parent.id==='daily_reports'?{body:text(value.content?.externalInfo||value.externalInfo),futurePlan:text(value.content?.futurePlan)}:
-                  ref.parent.id==='reports'?{body:text(value.results?.[entry.scope.childId]?.D),futurePlan:text(value.results?.[entry.scope.childId]?.futurePlan??value.results?.[entry.scope.childId]?.future_plan)}:
-                    {body:text(value.tree_comm_text),futurePlan:text(value.future_plan??value.futurePlan)};
+                const value=(await read(ref)).data();
+                if(!eligibleLegacy(value,entry.scope,key))continue;
+                if(ref.parent.id==='daily_reports'){
+                  const actual=rowScope(value);
+                  if(!actual||actual.officeId!==entry.scope.officeId||actual.childId!==entry.scope.childId||actual.date!==entry.scope.date)continue;
+                }
+                const fields=legacyFields(ref.path,value,entry.scope);
                 if(fields.body||fields.futurePlan)candidates.push({path:ref.path,fields});
               }
-              if(candidates.length)throw err('clinical-initial-choice','既存の内容を自動統合しません。正本にする内容を選択してください。',{scope:entry.scope,candidates,draft:entry.patch});
+              const bootstrap=request.bootstrap?.[key];
+              // Recompare all contributing text, including sources not selected.
+              // If it changed, show a fresh comparison and keep the typed draft.
+              const same=bootstrap&&equal(candidates,bootstrap.candidates);
+              const choices=same?bootstrap.choices:{};
+              let undecided=null;
+              for(const field of sharedKeys){
+                if(Object.hasOwn(entry.patch,field))continue;
+                const values=[...new Set(candidates.map(item=>item.fields[field]).filter(Boolean))];
+                if(values.length===1)carry[field]=values[0];
+                else if(values.length>1){
+                  if(values.includes(choices[field]))carry[field]=choices[field];
+                  else undecided??=field;
+                }
+              }
+              if(candidates.length&&(!same||undecided)){
+                const options=undecided?candidates.filter((item,index)=>item.fields[undecided]&&candidates.findIndex(row=>row.fields[undecided]===item.fields[undecided])===index):candidates;
+                const label=undecided==='body'?'通信本文':'今後の予定';
+                throw err('clinical-initial-choice',undecided?'引き継ぐ「'+label+'」を選んでください。ほかの欄は個別に引き継ぎます。':'初回の共有保存を確認してください。片方にだけある内容は引き継ぎます。',{scope:entry.scope,candidates:options,allCandidates:candidates,choices,field:undecided,draft:entry.patch});
+              }
             }
-            const selected=request.bootstrap?.[key];
-            if(selected){const source=await read(sdk.doc(db,selected.path));if(!source.exists()||!equal(source.data(),selected.expected))throw err('clinical-conflict','選択元が更新されています。再度確認してください。',{scope:entry.scope,latest:current,draft:entry.patch});}
-            const fields={body:'',futurePlan:'',...current?.fields,...selected?.fields,...entry.patch};
+            const fields={body:'',futurePlan:'',...current?.fields,...carry,...entry.patch};
             const changed=Object.fromEntries(Object.entries(fields).filter(([field,value])=>!equal(current?.fields?.[field],value)));
             if(Object.keys(changed).length)updated.push({scope:entry.scope,officeId:entry.scope.officeId,childId:entry.scope.childId,date:entry.scope.date,month:entry.scope.date.slice(0,7),revision:(current?.revision||0)+1,fields,previous:current,changed});
+            else if(current)observed.push(current);
           }
         }
         for(const edit of request.edits)if(edit.method==='clinicalRow'||edit.ref?.parent.id==='daily_reports'&&edit.method==='delete'){
@@ -369,9 +431,10 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
           // time lives at receipt.at, never inside records[].updatedAt.
           const {updatedAt,...receiptValue}=value;
           receipts.push({...receiptValue,fields:changed});}
+        for(const value of observed){const {updatedAt,fields,...metadata}=value;receipts.push({...metadata,fields:{}});}
         taskWrites.forEach(write=>write());
         tx.set(receiptRef,{signature,actor:request.actor,app:request.app,records:receipts,at:sdk.serverTimestamp()});
-        return saved;
+        return [...saved,...observed];
       });
       result?.forEach(value=>{
         // A newer subscription may arrive before this save acknowledgement.
@@ -392,7 +455,13 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
         const next={...edit.expected};for(const [path,value]of Object.entries(edit.data)){let node=next;const parts=path.split('.');for(const part of parts.slice(0,-1))node=node[part]={...node[part]};node[parts.at(-1)]=value;}bases.set(edit.ref.path,{data:next,revision:next._clinicalRevision||0});
       }
       for(const edit of request.edits)if(edit.assignmentChanges){const previous=bases.get(edit.ref.path)?.data||{},assignments={...previous.assignments};for(const [childId,value]of Object.entries(edit.assignmentChanges)){if(value)assignments[childId]=value;else delete assignments[childId];}bases.set(edit.ref.path,{data:{...previous,...edit.data,assignments},revision:previous._clinicalRevision||0});}
-      storage?.removeItem(draftKey(request));remembered.delete(request.id);conflicts.delete(request.id);onSaved(request);return result;
+      storage?.removeItem(draftKey(request));remembered.delete(request.id);conflicts.delete(request.id);
+      // Clear only the alias created by this identical, positively acknowledged retry.
+      if(submitted.id!==request.id&&intent(submitted)===intent(request)&&remembered.get(submitted.id)===submitted&&!conflicts.has(submitted.id)){
+        if(submittedDraft!=null&&storage?.getItem(draftKey(submitted))===submittedDraft)storage.removeItem(draftKey(submitted));
+        remembered.delete(submitted.id);
+      }
+      onSaved(request);return result;
     }catch(error){if(String(error.code||'').startsWith('clinical-'))notify(error,request,verify);throw error;}
   }
   function unflatten(patch){const data={};for(const [path,value]of Object.entries(patch)){let node=data;const parts=path.split('.');for(const key of parts.slice(0,-1))node=node[key]||={};node[parts.at(-1)]=value;}return data;}
@@ -418,8 +487,8 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
     acceptCleanRead:scope=>{const value=records.get(recordKey(scope));if(value)recordBases.set(recordKey(scope),value);},
     async getDoc(ref){const office=selectedOffice,actor=uid(),owner=auth.currentUser,snapshot=await sdk.getDocFromServer(ref);if(auth.currentUser?.uid!==actor||auth.currentUser!==owner)throw err('clinical-auth','読込中にアカウントが変わりました。');const result=await decorate(snapshot,office);if(auth.currentUser?.uid!==actor||auth.currentUser!==owner)throw err('clinical-auth','読込中にアカウントが変わりました。');return result;},
     async getDocs(query){const office=selectedOffice,actor=uid(),owner=auth.currentUser,snapshot=await sdk.getDocsFromServer(query);if(auth.currentUser?.uid!==actor||auth.currentUser!==owner)throw err('clinical-auth','読込中にアカウントが変わりました。');const result=await decorate(snapshot,office);if(auth.currentUser?.uid!==actor||auth.currentUser!==owner)throw err('clinical-auth','読込中にアカウントが変わりました。');return result;},
-    async commit(operations,verify,expectedRevisions){
-      const request=makeRequest(operations,expectedRevisions),owner=auth.currentUser;
+    async commit(operations,verify,expectedRevisions,fieldBases){
+      const request=makeRequest(operations,expectedRevisions,undefined,fieldBases),owner=auth.currentUser;
       return bindSubmittedDocumentBases(await execute(request,verify),operations,request,owner);
     },
     async transact(callback){
@@ -435,11 +504,11 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
       };
       await execute(request,verify);return result;
     },
-    async saveShared(scope,patch,expectedRevision,verify,relatedOperations=[]){
+    async saveShared(scope,patch,expectedRevision,verify,relatedOperations=[],baseFields){
       recordKey(scope);
       if(Object.keys(patch).some(key=>!sharedKeys.has(key)||typeof patch[key]!=='string'))throw err('clinical-patch','共有項目を確認してください。');
       const related=makeRequest(relatedOperations);
-      const request={...related,edits:[{method:'shared',scope:clone(scope),patch:clone(patch),expectedRevision},...related.edits]},owner=auth.currentUser;
+      const request={...related,edits:[{method:'shared',scope:clone(scope),patch:clone(patch),expectedRevision,...(baseFields?{baseFields:copyPlain(baseFields)}:{})},...related.edits]},owner=auth.currentUser;
       return bindSubmittedDocumentBases(await execute(request,verify),relatedOperations,request,owner);
     },
     async resolve(id,choice,candidate){
@@ -454,15 +523,12 @@ export function createClinicalRuntime(sdk,{db,auth,app,storage,verifyDocument,on
       const retry={...request,id:globalThis.crypto.randomUUID()};
       if(error.code==='clinical-initial-choice'){
         const selected=error.details.candidates[candidate];if(!selected)throw err('clinical-resolution','既存の候補を選択してください。');
-        const snapshot=await sdk.getDocFromServer(sdk.doc(db,selected.path));
-        if(!snapshot.exists())throw err('clinical-conflict','選択元がなくなりました。');
-        const value=snapshot.data();
-        // Re-read text, compare to the displayed candidate before initializing.
-        const fields=snapshot.ref.parent.id==='daily_reports'?{body:text(value.content?.externalInfo||value.externalInfo),futurePlan:text(value.content?.futurePlan)}:snapshot.ref.parent.id==='reports'?{body:text(value.results?.[scope.childId]?.D),futurePlan:text(value.results?.[scope.childId]?.futurePlan??value.results?.[scope.childId]?.future_plan)}:{body:text(value.tree_comm_text),futurePlan:text(value.future_plan??value.futurePlan)};
-        if(!equal(fields,selected.fields))throw err('clinical-conflict','候補が更新されました。再読込して確認してください。');
-        retry.bootstrap={...retry.bootstrap,[key]:{...selected,expected:value}};
+        const field=error.details.field;
+        retry.bootstrap={...retry.bootstrap,[key]:{
+          candidates:error.details.allCandidates,choices:{...error.details.choices,...(field?{[field]:selected.fields[field]}:{})}
+        }};
       }else if(error.code==='clinical-conflict'){
-        retry.edits=retry.edits.map(edit=>edit.scope&&recordKey(edit.scope)===key?{...edit,expectedRevision:error.details.latest?.revision||0}:edit);
+        retry.edits=retry.edits.map(edit=>edit.scope&&recordKey(edit.scope)===key?{...edit,expectedRevision:error.details.latest?.revision||0,...(edit.baseFields?{baseFields:copyPlain(error.details.latest?.fields||{})}:{})}:edit);
       }else if(error.code==='clinical-row-conflict'||error.code==='clinical-metadata-conflict'){
         retry.edits=retry.edits.map(edit=>edit.ref?.path===error.details.path?{...edit,expected:edit.method==='updateLeaves'?error.details.latest:{data:error.details.latest,revision:error.details.latest?._clinicalRevision||0},...(edit.assignmentChanges?{expectedAssignments:Object.fromEntries(Object.keys(edit.assignmentChanges).map(childId=>[childId,error.details.latest?.assignments?.[childId]||'']))}:{})}:edit);
       }else throw error;

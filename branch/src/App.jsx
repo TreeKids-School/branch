@@ -3650,7 +3650,7 @@ export default function App({ storage = callStorage, subscribeDocument = onSnaps
                                 onSaveTree={(id, res, sourceContext) => {
                                     if (sourceContext?.date !== selectedDate || (sourceContext.officeId || '') !== (selectedOffice?.id || '')) throw Object.assign(new Error('日付・事業所が切り替わったため保存を中止しました。'), { code: 'report-context-changed' });
                                     return saveResults({ ...results, [id]: res }, summaryC, id,
-                                        { expectedRevision:sourceContext.expectedRevision,baseD: sourceContext.baseD, baseSharedD: sourceContext.baseSharedD,
+                                        { expectedRevision:sourceContext.expectedRevision,baseD: sourceContext.baseD, baseSharedD: sourceContext.baseSharedD, baseFuturePlan: sourceContext.baseFuturePlan,
                                             alternatives: sourceContext.alternatives, patch: { ...res, staffName: getCurrentStaffName() } });
                                 }}
                                 onClose={handlePanelClose}

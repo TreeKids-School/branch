@@ -112,7 +112,7 @@ export default function MemoPanel({
     const draftScope = draftScopeKey(draftDate, officeId, child?.id);
     const [hydratedDraftScope, setHydratedDraftScope] = useState(null);
     const onSaveTree = (childId, updates, context = {}) => Promise.resolve(saveTreeForReport(childId, updates, {
-        date: draftDate, officeId, baseD: initialTextRef.current, expectedRevision:initialSharedRevisionRef.current, ...context
+        date: draftDate, officeId, baseD: initialTextRef.current, baseFuturePlan: initialFutureTextRef.current, expectedRevision:initialSharedRevisionRef.current, ...context
     }));
 
     // ── 端末内下書き保護（手元ボード）用ヘルパー ──

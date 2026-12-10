@@ -8,7 +8,7 @@ import { createCommunicationWriter, changedResultFields, metadataOnlyReport, kee
 import { draftScopeKey } from '../utils/reportScope';
 import { createAuditCorrectionWriter } from '../utils/auditCorrection';
 
-const writeResultPatch = async ({reportId,childId,date,officeId,patch,expectedRevision}) => {
+const writeResultPatch = async ({reportId,childId,date,officeId,patch,expectedRevision,baseD,baseSharedD,baseFuturePlan}) => {
     const scope={officeId,childId,date},shared={},own={};
     for(const [key,value]of Object.entries(patch||{})){
         if(key==='D')shared.body=value;
@@ -18,7 +18,8 @@ const writeResultPatch = async ({reportId,childId,date,officeId,patch,expectedRe
     const operations=Object.keys(own).length?[{method:'set',ref:doc(firestore,'reports',reportId),data:{results:{[childId]:own}},options:{merge:true}}]:[];
     // Body and diary status are one operation: either both commit or neither does.
     let committed;
-    if(Object.keys(shared).length)committed=(await clinicalRuntime.saveShared(scope,shared,expectedRevision??clinicalRuntime.baseRevision(scope),undefined,operations))?.find(value=>value.scope.officeId===officeId&&value.scope.childId===childId&&value.scope.date===date);
+    const baseFields={...(typeof (baseSharedD??baseD)==='string'?{body:baseSharedD??baseD}:{}),...(typeof baseFuturePlan==='string'?{futurePlan:baseFuturePlan}:{})};
+    if(Object.keys(shared).length)committed=(await clinicalRuntime.saveShared(scope,shared,expectedRevision??clinicalRuntime.baseRevision(scope),undefined,operations,Object.keys(baseFields).length?baseFields:undefined))?.find(value=>value.scope.officeId===officeId&&value.scope.childId===childId&&value.scope.date===date);
     else if(operations.length)await clinicalRuntime.commit(operations);
     // The acknowledgement describes this save, not a newer subscription value.
     const canonical=committed;
